@@ -1,6 +1,7 @@
 package com.example.webdav
 
 import cats.effect.{ExitCode, IO, IOApp, Resource}
+import cats.effect.metrics.CpuStarvationWarningMetrics
 import cats.syntax.all.*
 import ch.qos.logback.classic.{Level, Logger as LogbackLogger}
 import com.example.webdav.auth.Authenticator
@@ -15,6 +16,9 @@ import org.typelevel.log4cats.slf4j.Slf4jLogger
 import java.nio.file.{Path, Paths}
 
 object Main extends IOApp:
+
+  /** 关闭 Cats Effect 的 CPU 饥饿 stderr 提示；如需排查阻塞调用可改为记录到日志。 */
+  override protected def onCpuStarvationWarn(metrics: CpuStarvationWarningMetrics): IO[Unit] = IO.unit
 
   def run(args: List[String]): IO[ExitCode] =
     program(args).use(_ => IO.never).as(ExitCode.Success)
