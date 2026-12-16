@@ -7,6 +7,7 @@ import com.example.webdav.lock.Depth
 import org.http4s.Request
 import org.typelevel.ci.{CIString, CIStringSyntax}
 
+import java.time.Instant
 import scala.util.Try
 
 final case class ParsedHeaders(
@@ -19,7 +20,10 @@ final case class ParsedHeaders(
     ifMatch: Option[Set[String]],
     ifNoneMatch: Option[Set[String]],
     range: Option[RangeSpec],
-    contentType: Option[String]
+    contentType: Option[String],
+    ifModifiedSince: Option[Instant] = None,
+    ifUnmodifiedSince: Option[Instant] = None,
+    ifRange: Option[IfRange] = None
 ):
   /** 已提交的锁令牌：If 头里出现的 + Lock-Token 头。 */
   def submittedTokens: Set[String] =
@@ -85,8 +89,16 @@ object WebDavHeaders:
       ifMatch = raw("If-Match").map(ConditionalHeaders.parseEntityTags),
       ifNoneMatch = raw("If-None-Match").map(ConditionalHeaders.parseEntityTags),
       range = raw("Range").flatMap(RangeSpec.parse),
-      contentType = raw("Content-Type")
+      contentType = raw("Content-Type"),
+      ifModifiedSince = raw("If-Modified-Since").flatMap(HttpDates.parse),
+      ifUnmodifiedSince = raw("If-Unmodified-Since").flatMap(HttpDates.parse),
+      ifRange = raw("If-Range").flatMap(parseIfRange)
     )
+
+  private def parseIfRange(raw: String): Option[IfRange] =
+    val trimmed = raw.trim
+    if trimmed.startsWith("W/") || trimmed.startsWith("\"") then Some(IfRange.EntityTag(trimmed))
+    else HttpDates.parse(trimmed).map(IfRange.Date.apply)
 
   private def parseDepth(raw: String): Either[WebDavError, Depth] =
     Depth.parse(raw).toRight(WebDavError.BadRequest(s"非法的 Depth 头: $raw"))

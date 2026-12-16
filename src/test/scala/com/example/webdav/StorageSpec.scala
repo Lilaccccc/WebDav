@@ -19,6 +19,9 @@ class StorageSpec extends CatsEffectSuite:
   private val log = Slf4jLogger.getLogger[IO]
 
   private def withStorage[A](f: (Storage, Path) => IO[A]): IO[A] =
+    withStorageConfig(followSymlinks = false)(f)
+
+  private def withStorageConfig[A](followSymlinks: Boolean)(f: (Storage, Path) => IO[A]): IO[A] =
     for
       dir <- IO.blocking(Files.createTempDirectory("webdav-storage-"))
       storage <- LocalStorage
@@ -27,7 +30,7 @@ class StorageSpec extends CatsEffectSuite:
           allowCreate = true,
           allowDelete = true,
           allowOverwrite = true,
-          followSymlinks = false,
+          followSymlinks = followSymlinks,
           maxPropfindEntries = 100,
           maxXmlBytes = 64 * 1024
         ), log)
@@ -35,6 +38,17 @@ class StorageSpec extends CatsEffectSuite:
       result <- f(storage, dir)
       _ <- IO.blocking(deleteRecursively(dir))
     yield result
+
+  private def createSymlinkOrSkip(link: Path, target: Path): IO[Boolean] =
+    IO.blocking {
+      try
+        Files.createSymbolicLink(link, target)
+        true
+      catch
+        case _: UnsupportedOperationException => false
+        case _: java.nio.file.FileSystemException => false
+        case _: SecurityException => false
+    }
 
   private def deleteRecursively(target: Path): Unit =
     if Files.exists(target) then
@@ -198,5 +212,106 @@ class StorageSpec extends CatsEffectSuite:
       yield
         assertEquals(children.map(_.name), List("a.txt"))
         assertEquals(leftovers, Nil)
+    }
+  }
+
+  test("createEmptyIfAbsent 只在不存在时创建，不覆盖已有内容") {
+    withStorage { (storage, _) =>
+      for
+        first <- storage.createEmptyIfAbsent("new.txt")
+        _ <- storage.write("new.txt", bytes("data"), 1024)
+        second <- storage.createEmptyIfAbsent("new.txt")
+        content <- readAll(storage.read("new.txt"))
+      yield
+        assert(first)
+        assert(!second)
+        assertEquals(content, "data")
+    }
+  }
+
+  test("存储层并发 MOVE 与写入同一路径不会丢失数据或留下临时文件") {
+    withStorage { (storage, root) =>
+      for
+        _ <- storage.write("a.txt", bytes("old"), 1024)
+        _ <- (storage.move("a.txt", "b.txt", overwrite = true),
+              storage.write("a.txt", bytes("new"), 1024)).parTupled
+        b <- storage.stat("b.txt").flatMap {
+          case Some(_) => readAll(storage.read("b.txt"))
+          case None    => IO.pure("<missing>")
+        }
+        a <- storage.stat("a.txt").flatMap {
+          case Some(_) => readAll(storage.read("a.txt"))
+          case None    => IO.pure("<missing>")
+        }
+        leftovers <- IO.blocking(leftoverNames(root))
+      yield
+        assert(Set("old", "new").contains(b))
+        assert(a == "<missing>" || a == "new")
+        assertEquals(leftovers, Nil)
+    }
+  }
+
+  test("follow-symlinks=false 时符号链接的 stat/GET/PUT/COPY/MOVE 一律拒绝") {
+    withStorageConfig(followSymlinks = false) { (storage, root) =>
+      for
+        _ <- storage.write("target.txt", bytes("target"), 1024)
+        created <- createSymlinkOrSkip(root.resolve("link.txt"), Path.of("target.txt"))
+        _ <- if !created then IO.unit
+             else
+               for
+                 statResult <- storage.stat("link.txt").attempt
+                 readResult <- readAll(storage.read("link.txt")).attempt
+                 writeResult <- storage.write("link.txt", bytes("x"), 1024).attempt
+                 copyResult <- storage.copy("link.txt", "copy.txt", overwrite = true).attempt
+                 moveResult <- storage.move("link.txt", "moved.txt", overwrite = true).attempt
+               yield
+                 assert(statResult.left.exists(_.isInstanceOf[WebDavError.Forbidden]))
+                 assert(readResult.isLeft)
+                 assert(writeResult.isLeft)
+                 assert(copyResult.isLeft)
+                 assert(moveResult.isLeft)
+      yield ()
+    }
+  }
+
+  test("follow-symlinks=true 时允许根目录内符号链接且拒绝逃逸根目录") {
+    withStorageConfig(followSymlinks = true) { (storage, root) =>
+      for
+        _ <- storage.write("target.txt", bytes("target"), 1024)
+        created <- createSymlinkOrSkip(root.resolve("link.txt"), Path.of("target.txt"))
+        result <- if !created then IO.unit
+                  else
+                    for
+                      statResource <- storage.stat("link.txt")
+                      readContent <- readAll(storage.read("link.txt"))
+                      _ <- storage.write("link.txt", bytes("updated"), 1024)
+                      targetContent <- readAll(storage.read("target.txt"))
+                      _ <- storage.copy("link.txt", "copy.txt", overwrite = true)
+                      copyContent <- readAll(storage.read("copy.txt"))
+                      _ <- storage.move("link.txt", "moved.txt", overwrite = true)
+                      movedContent <- readAll(storage.read("moved.txt"))
+                      linkAfterMove <- storage.stat("link.txt")
+                      outsideDir <- IO.blocking(Files.createTempDirectory("webdav-outside-"))
+                      outsideFile = outsideDir.resolve("outside.txt")
+                      _ <- IO.blocking(Files.writeString(outsideFile, "outside"))
+                      escapeLink <- createSymlinkOrSkip(root.resolve("escape.txt"), outsideFile)
+                      escapeResult <- if !escapeLink then IO.pure(())
+                                      else
+                                        for
+                                          escapeStat <- storage.stat("escape.txt").attempt
+                                          escapeRead <- readAll(storage.read("escape.txt")).attempt
+                                        yield
+                                          assert(escapeStat.isLeft)
+                                          assert(escapeRead.isLeft)
+                      _ <- IO.blocking(deleteRecursively(outsideDir))
+                    yield
+                      assertEquals(statResource.map(_.size), Some(6L))
+                      assertEquals(readContent, "target")
+                      assertEquals(targetContent, "updated")
+                      assertEquals(copyContent, "updated")
+                      assertEquals(movedContent, "updated")
+                      assertEquals(linkAfterMove, None)
+                      escapeResult
+      yield result
     }
   }

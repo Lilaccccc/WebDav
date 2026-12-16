@@ -7,6 +7,7 @@ import com.example.webdav.error.WebDavError
 import com.example.webdav.lock.Depth
 import com.example.webdav.storage.{DeadProperty, FileResource}
 import com.example.webdav.xml.XmlNode
+import fs2.Stream
 import org.http4s.Response
 
 import java.time.temporal.ChronoUnit
@@ -14,6 +15,8 @@ import java.time.temporal.ChronoUnit
 object PropertyHandler extends WebDavMethodHandler:
 
   private val OctetStream = "application/octet-stream"
+  private val ResponseConcurrency = 8
+  private val MaxTraversalDepth = 64
 
   private final case class PropEntry(qname: XmlCodec.QName, node: XmlNode)
 
@@ -40,9 +43,14 @@ object PropertyHandler extends WebDavMethodHandler:
       depth <- resolveDepth(ctx)
       entries <- collect(ctx, root, depth)
       now <- IO.realTimeInstant
-      responses <- entries.traverse { case (storagePath, resource) =>
-        buildResponse(ctx, storagePath, resource, request, now)
-      }
+      responses <- Stream
+        .emits(entries)
+        .covary[IO]
+        .parEvalMap(ResponseConcurrency) { case (storagePath, resource) =>
+          buildResponse(ctx, storagePath, resource, request, now)
+        }
+        .compile
+        .toList
     yield Responses.multistatus(XmlCodec.multistatus(responses))
 
   private def readPropFindRequest(ctx: WebDavContext): IO[XmlCodec.PropFindRequest] =
@@ -70,8 +78,10 @@ object PropertyHandler extends WebDavMethodHandler:
     else
       val limit = ctx.config.storage.maxPropfindEntries
       Ref.of[IO, Vector[(String, FileResource)]](Vector(ctx.storagePath -> root)).flatMap { ref =>
-        def walk(storagePath: String, current: Depth): IO[Unit] =
+        def walk(storagePath: String, current: Depth, level: Int): IO[Unit] =
           if current == Depth.Zero then IO.unit
+          else if level > MaxTraversalDepth then
+            IO.raiseError(WebDavError.InsufficientStorage(s"PROPFIND 目录层级超过上限 $MaxTraversalDepth"))
           else
             ctx.storage.list(storagePath).flatMap(_.traverse_ { child =>
               for
@@ -82,12 +92,14 @@ object PropertyHandler extends WebDavMethodHandler:
                 _ <- IO.raiseWhen(size > limit)(
                   WebDavError.InsufficientStorage(s"PROPFIND 条目数超过上限 $limit")
                 )
-                _ <- if child.isDirectory && current == Depth.Infinity then walk(child.path, Depth.Infinity)
-                     else IO.unit
+                _ <-
+                  if child.isDirectory && current == Depth.Infinity then
+                    walk(child.path, Depth.Infinity, level + 1)
+                  else IO.unit
               yield ()
             })
 
-        walk(ctx.storagePath, depth) *> ref.get.map(_.toList)
+        walk(ctx.storagePath, depth, 0) *> ref.get.map(_.toList)
       }
 
   private def buildResponse(
@@ -164,38 +176,42 @@ object PropertyHandler extends WebDavMethodHandler:
   private def proppatch(ctx: WebDavContext): IO[Response[IO]] =
     for
       _ <- ctx.requireWritable
-      current <- ctx.storage.stat(ctx.storagePath).flatMap {
-        case Some(found) => IO.pure(found)
-        case None        => IO.raiseError(WebDavError.NotFound(s"资源不存在: ${ctx.path}"))
+      response <- ctx.storage.withPathLocks(List(ctx.storagePath)) {
+        for
+          current <- ctx.storage.stat(ctx.storagePath).flatMap {
+            case Some(found) => IO.pure(found)
+            case None        => IO.raiseError(WebDavError.NotFound(s"资源不存在: ${ctx.path}"))
+          }
+          _ <- ctx.evaluateIfHeader(ctx.path, Some(current.etag))
+          _ <- ctx.checkConditionalWrite(Some(current))
+          _ <- ctx.requireLockToken(ctx.path)
+          bytes <- Bodies.collect(ctx.body, ctx.config.storage.maxXmlBytes)
+          update <- IO.blocking(XmlCodec.parsePropertyUpdate(bytes)).flatMap { parsed =>
+            IO.fromEither(parsed.left.map(WebDavError.BadRequest(_)))
+          }
+          writableSets = update.sets.filterNot { case (qname, _) => isProtected(qname) }
+          writableRemoves = update.removes.filterNot(isProtected)
+          denied = update.sets.map(_._1).filter(isProtected) ++ update.removes.filter(isProtected)
+          _ <- if writableSets.isEmpty && writableRemoves.isEmpty then IO.unit
+               else
+                 ctx.props.update(
+                   ctx.storagePath,
+                   writableSets.map { case (qname, node) => DeadProperty(qname.namespace, qname.name, node.toString) },
+                   writableRemoves.map(qname => (qname.namespace, qname.name))
+                 )
+        yield
+          val applied = (writableSets.map(_._1) ++ writableRemoves).map(qname => propElem(qname, Nil))
+          val rejected = denied.map(qname => propElem(qname, Nil))
+          val propstats = List(
+            Option.when(applied.nonEmpty)(XmlCodec.propstat(applied, 200)),
+            Option.when(rejected.nonEmpty)(
+              XmlCodec.propstat(rejected, 403, Some("cannot-modify-protected-property"))
+            )
+          ).flatten
+          val href = ctx.hrefOf(ctx.storagePath, current.isDirectory)
+          Responses.multistatus(XmlCodec.multistatus(List(XmlCodec.response(href, propstats))))
       }
-      _ <- ctx.evaluateIfHeader(ctx.path, Some(current.etag))
-      _ <- ctx.checkConditionalWrite(Some(current))
-      _ <- ctx.requireLockToken(ctx.path)
-      bytes <- Bodies.collect(ctx.body, ctx.config.storage.maxXmlBytes)
-      update <- IO.blocking(XmlCodec.parsePropertyUpdate(bytes)).flatMap { parsed =>
-        IO.fromEither(parsed.left.map(WebDavError.BadRequest(_)))
-      }
-      writableSets = update.sets.filterNot { case (qname, _) => isProtected(qname) }
-      writableRemoves = update.removes.filterNot(isProtected)
-      denied = update.sets.map(_._1).filter(isProtected) ++ update.removes.filter(isProtected)
-      _ <- if writableSets.isEmpty && writableRemoves.isEmpty then IO.unit
-           else
-             ctx.props.update(
-               ctx.storagePath,
-               writableSets.map { case (qname, node) => DeadProperty(qname.namespace, qname.name, node.toString) },
-               writableRemoves.map(qname => (qname.namespace, qname.name))
-             )
-    yield
-      val applied = (writableSets.map(_._1) ++ writableRemoves).map(qname => propElem(qname, Nil))
-      val rejected = denied.map(qname => propElem(qname, Nil))
-      val propstats = List(
-        Option.when(applied.nonEmpty)(XmlCodec.propstat(applied, 200)),
-        Option.when(rejected.nonEmpty)(
-          XmlCodec.propstat(rejected, 403, Some("cannot-modify-protected-property"))
-        )
-      ).flatten
-      val href = ctx.hrefOf(ctx.storagePath, current.isDirectory)
-      Responses.multistatus(XmlCodec.multistatus(List(XmlCodec.response(href, propstats))))
+    yield response
 
   /** DAV: 命名空间下的活属性全部只读，客户端改它们一律 403。 */
   private def isProtected(qname: XmlCodec.QName): Boolean = qname.namespace == XmlCodec.Dav

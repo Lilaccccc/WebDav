@@ -26,7 +26,10 @@ final case class StorageConfig(
     allowOverwrite: Boolean,
     followSymlinks: Boolean,
     maxPropfindEntries: Int,
-    maxXmlBytes: Long
+    maxXmlBytes: Long,
+    maxPropertiesPerResource: Int = 1000,
+    maxPropertyBytes: Long = 64L * 1024,
+    maxPropertiesBytes: Long = 256L * 1024
 )
 
 final case class MountConfig(

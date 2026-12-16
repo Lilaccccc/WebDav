@@ -31,16 +31,28 @@ object ReadHandler extends WebDavMethodHandler:
       Header.Raw(ci"Accept-Ranges", "bytes")
     )
     val contentType = resource.contentType.getOrElse(OctetStream)
+    val etag = resource.etag
+    val lastModified = resource.lastModified
 
-    val notModified = ctx.headers.ifNoneMatch.exists { tags =>
-      tags.contains("*") || tags.exists(tag => Etags.weakEquals(resource.etag, tag))
-    }
+    // RFC 9110 §13.2：If-Match -> If-Unmodified-Since -> If-None-Match -> If-Modified-Since -> If-Range
+    val ifMatchFails = ConditionalHeaders.ifMatchFails(ctx.headers.ifMatch, Some(etag), exists = true)
+    val unmodifiedSinceFails =
+      ctx.headers.ifMatch.isEmpty &&
+        ConditionalHeaders.ifUnmodifiedSinceFails(ctx.headers.ifUnmodifiedSince, Some(lastModified), exists = true)
+    val noneMatch = ConditionalHeaders.ifNoneMatchMatches(ctx.headers.ifNoneMatch, Some(etag), exists = true)
+    val modifiedSinceHit =
+      ctx.headers.ifNoneMatch.isEmpty &&
+        ConditionalHeaders.ifModifiedSinceNotModified(ctx.headers.ifModifiedSince, Some(lastModified), exists = true)
 
-    if notModified then IO.pure(Responses.empty(Status.NotModified, commonHeaders*))
+    if ifMatchFails || unmodifiedSinceFails then
+      IO.raiseError(WebDavError.PreconditionFailed("If-Match 或 If-Unmodified-Since 条件不成立"))
+    else if noneMatch || modifiedSinceHit then
+      IO.pure(Responses.empty(Status.NotModified, commonHeaders*))
     else
-      IO.raiseWhen(ConditionalHeaders.ifMatchFails(ctx.headers.ifMatch, Some(resource.etag), exists = true))(
-        WebDavError.PreconditionFailed("If-Match 条件不成立")
-      ) *> (ctx.headers.range match
+      val effectiveRange = ctx.headers.range.filter { _ =>
+        ctx.headers.ifRange.forall(ir => ConditionalHeaders.ifRangeMatches(ir, etag, lastModified))
+      }
+      effectiveRange match
         case None =>
           IO.pure(
             Responses.stream(
@@ -70,7 +82,7 @@ object ReadHandler extends WebDavMethodHandler:
                   contentType,
                   (Header.Raw(ci"Content-Range", s"bytes ${range.start}-${range.end}/${resource.size}") :: commonHeaders)*
                 )
-              ))
+              )
 
   /** 集合的 GET 没有标准定义，返回一个可点击的 HTML 列表，方便浏览器直接浏览。 */
   private def listing(ctx: WebDavContext): IO[Response[IO]] =

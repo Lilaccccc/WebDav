@@ -1,11 +1,12 @@
 package com.example.webdav.protocol
 
 import cats.effect.IO
+import cats.syntax.all.*
 import com.example.webdav.config.Permission
 import com.example.webdav.error.WebDavError
 import com.example.webdav.lock.{Depth, LockInfo}
+import com.example.webdav.storage.FileResource
 import com.example.webdav.xml.XmlNode
-import fs2.Stream
 import org.http4s.{Response, Status}
 
 import java.time.Instant
@@ -24,35 +25,61 @@ object LockHandler extends WebDavMethodHandler:
     for
       _ <- ctx.requireWritable
       body <- Bodies.collect(ctx.body, ctx.config.storage.maxXmlBytes)
-      current <- ctx.storage.stat(ctx.storagePath)
-      _ <- ctx.evaluateIfHeader(ctx.path, current.map(_.etag))
+      parsed <- if Bodies.isBlank(body) then IO.pure(None)
+                else
+                  IO.blocking(XmlCodec.parseLockInfo(body)).flatMap { result =>
+                    IO.fromEither(result.left.map(WebDavError.BadRequest(_))).map(Some(_))
+                  }
+      _ <- parsed.traverse_(validate)
       timeout = timeoutOf(ctx)
-      response <- if Bodies.isBlank(body) then refresh(ctx, timeout) else create(ctx, body, current, timeout)
+      response <- ctx.storage.withPathLocks(List(ctx.storagePath)) {
+        for
+          current <- ctx.storage.stat(ctx.storagePath)
+          _ <- ctx.evaluateIfHeader(ctx.path, current.map(_.etag))
+          result <- parsed match
+            case None          => refresh(ctx, timeout)
+            case Some(request) => create(ctx, request, current, timeout)
+        yield result
+      }
     yield response
 
-  /** 空请求体的 LOCK 是刷新：令牌必须已经提交，否则无法判断客户端想刷新哪把锁。 */
+  /** 空请求体的 LOCK 是刷新：令牌必须通过 If 头提交，且只能刷新直接加在 Request-URI 上的锁。 */
   private def refresh(ctx: WebDavContext, timeout: Option[FiniteDuration]): IO[Response[IO]] =
+    val tokens = ctx.headers.ifHeader.map(_.submittedTokens).getOrElse(Set.empty)
     for
-      token <- IO.fromOption(submittedToken(ctx))(WebDavError.BadRequest("刷新锁必须提交锁令牌"))
-      info <- ctx.locks.refresh(token, timeout)
+      _ <- IO.raiseWhen(tokens.isEmpty)(
+        WebDavError.BadRequest("刷新锁必须通过 If 头提交锁令牌")
+      )
+      info <- refreshFirst(ctx, tokens.toList, timeout)
       now <- IO.realTimeInstant
       href <- ctx.lockHref(info)
     yield lockResponse(info, href, now, Status.Ok)
 
+  private def refreshFirst(
+      ctx: WebDavContext,
+      tokens: List[String],
+      timeout: Option[FiniteDuration]
+  ): IO[LockInfo] =
+    tokens match
+      case Nil => IO.raiseError(WebDavError.BadRequest("刷新锁必须通过 If 头提交锁令牌"))
+      case token :: rest =>
+        ctx.locks.refresh(ctx.path, token, timeout).handleErrorWith { error =>
+          if rest.nonEmpty then refreshFirst(ctx, rest, timeout) else IO.raiseError(error)
+        }
+
   private def create(
       ctx: WebDavContext,
-      body: Array[Byte],
-      current: Option[com.example.webdav.storage.FileResource],
+      request: XmlCodec.LockRequest,
+      current: Option[FileResource],
       timeout: Option[FiniteDuration]
   ): IO[Response[IO]] =
     for
-      request <- IO.blocking(XmlCodec.parseLockInfo(body)).flatMap { parsed =>
-        IO.fromEither(parsed.left.map(WebDavError.BadRequest(_)))
-      }
-      _ <- validate(request)
       depth = ctx.headers.depth.getOrElse(Depth.Infinity)
       created <- if current.isEmpty then createLockNull(ctx) else IO.pure(false)
-      info <- ctx.locks.lock(ctx.path, request.owner, depth, timeout)
+      info <- ctx.locks.lock(ctx.path, request.owner, depth, timeout).handleErrorWith { error =>
+        if created then ctx.storage.delete(ctx.storagePath).attempt.void *> IO.raiseError(error)
+        else IO.raiseError(error)
+      }
       now <- IO.realTimeInstant
       href <- ctx.lockHref(info)
     yield lockResponse(info, href, now, if created then Status.Created else Status.Ok)
@@ -67,7 +94,7 @@ object LockHandler extends WebDavMethodHandler:
         )
       )
 
-  /** lock-null 资源：客户端先加锁再写入时，服务端必须先把空资源建出来，否则锁无从附着。 */
+  /** lock-null 资源：在路径锁保护下用 CREATE_NEW 原子创建空文件，失败时清理本次创建的资源。 */
   private def createLockNull(ctx: WebDavContext): IO[Boolean] =
     for
       _ <- IO.raiseUnless(ctx.config.storage.allowCreate)(WebDavError.Forbidden("服务端禁止创建新资源"))
@@ -75,8 +102,8 @@ object LockHandler extends WebDavMethodHandler:
       _ <- IO.raiseUnless(parent.exists(_.isDirectory))(
         WebDavError.Conflict(s"父目录不存在: ${ctx.path}")
       )
-      _ <- ctx.storage.write(ctx.storagePath, Stream.empty.covary[IO], ctx.maxFileSize)
-    yield true
+      created <- ctx.storage.createEmptyIfAbsent(ctx.storagePath)
+    yield created
 
   private def unlock(ctx: WebDavContext): IO[Response[IO]] =
     for

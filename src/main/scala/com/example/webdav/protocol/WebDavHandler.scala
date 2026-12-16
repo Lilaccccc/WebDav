@@ -6,11 +6,12 @@ import com.example.webdav.auth.Authenticator
 import com.example.webdav.config.AppConfig
 import com.example.webdav.error.WebDavError
 import com.example.webdav.lock.LockManager
-import com.example.webdav.storage.{PathResolver, PropertyStore, Storage}
+import com.example.webdav.storage.{CoordinatedResourceOperations, PathResolver, PropertyStore, ResourceOperations, Storage}
 import org.http4s.{HttpRoutes, Request, Response, Status}
 import org.typelevel.log4cats.Logger
 
-final case class MountRuntime(storage: Storage, props: PropertyStore)
+final case class MountRuntime(storage: Storage, props: PropertyStore):
+  val ops: ResourceOperations = new CoordinatedResourceOperations(storage, props)
 
 /** 请求管线：方法判定 -> 认证 -> 路径解析 -> 头部解析 -> 具体方法处理器 -> 错误映射。 */
 final class WebDavHandler(

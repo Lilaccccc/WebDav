@@ -75,3 +75,8 @@ object HttpDates:
 
   def rfc1123(instant: java.time.Instant): String =
     Formatter.format(java.time.ZonedDateTime.ofInstant(instant, java.time.ZoneOffset.UTC))
+
+  /** 解析 HTTP-date；格式非法时按 RFC 9110 忽略该条件头。 */
+  def parse(raw: String): Option[java.time.Instant] =
+    try Some(java.time.ZonedDateTime.parse(raw.trim, Formatter).toInstant)
+    catch case _: java.time.format.DateTimeParseException => None

@@ -1,7 +1,6 @@
 package com.example.webdav.storage
 
 import cats.effect.{IO, Ref, Resource}
-import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import com.example.webdav.config.{MountConfig, StorageConfig}
 import com.example.webdav.error.WebDavError
@@ -14,16 +13,20 @@ import java.nio.ByteBuffer
 import java.nio.channels.SeekableByteChannel
 import java.nio.file.*
 import java.nio.file.attribute.BasicFileAttributes
-import java.time.Instant
 import scala.jdk.CollectionConverters.*
+import scala.util.control.NonFatal
 
 final class LocalStorage private (
     val realRoot: java.nio.file.Path,
     followSymlinks: Boolean,
-    writeLocks: Vector[Semaphore[IO]]
+    maxListEntries: Int,
+    pathLocks: PathLocks
 ) extends Storage:
 
   import LocalStorage.*
+
+  override def withPathLocks[A](paths: List[String])(fa: IO[A]): IO[A] =
+    pathLocks.withLocks(paths)(fa)
 
   def stat(path: String): IO[Option[FileResource]] =
     for
@@ -41,18 +44,39 @@ final class LocalStorage private (
       target <- resolve(path)
       attrs <- readAttributes(target).recoverWith {
         case _: NoSuchFileException => IO.raiseError(WebDavError.NotFound(s"资源不存在: $path"))
+        case e: IOException         => IO.raiseError(WebDavError.Internal(s"读取属性失败: ${e.getMessage}"))
       }
       _ <- IO.raiseUnless(attrs.isDirectory)(WebDavError.Conflict(s"不是目录: $path"))
-      children <- IO.blocking {
+      listed <- IO.blocking {
         val stream = Files.list(target)
-        try stream.iterator().asScala.toList
+        try
+          val iterator = stream.iterator().asScala
+          val buffer = scala.collection.mutable.ListBuffer.empty[java.nio.file.Path]
+          var tooMany = false
+          while iterator.hasNext && !tooMany do
+            val child = iterator.next()
+            if child.getFileName.toString != PropertyStore.ReservedDir then
+              if buffer.size >= maxListEntries then tooMany = true
+              else buffer += child
+          (buffer.toList, tooMany)
         finally stream.close()
       }
-      visible = children.filterNot(_.getFileName.toString == PropertyStore.ReservedDir)
-      resources <- visible.traverse { child =>
+      (visible, tooMany) = listed
+      _ <- IO.raiseWhen(tooMany)(WebDavError.InsufficientStorage(s"目录条目数超过上限 $maxListEntries"))
+      resources <- visible.flatTraverse { child =>
         val name = child.getFileName.toString
         val childPath = if path.isEmpty then name else s"$path/$name"
-        readAttributes(child).map(toResource(childPath, child, _))
+        resolve(childPath).attempt.flatMap {
+          case Left(_) => IO.pure(Nil) // 符号链接被禁用或逃出根目录时不列出
+          case Right(resolved) =>
+            readAttributes(resolved).attempt.flatMap {
+              case Right(childAttrs) => IO.pure(List(toResource(childPath, child, childAttrs)))
+              case Left(_: NoSuchFileException) => IO.pure(Nil)
+              case Left(e: IOException) =>
+                IO.raiseError(WebDavError.Internal(s"读取属性失败: ${e.getMessage}"))
+              case Left(e) => IO.raiseError(e)
+            }
+        }
       }
     yield resources.sortBy(_.name.toLowerCase)
 
@@ -66,49 +90,67 @@ final class LocalStorage private (
         case Left(e) => Stream.raiseError[IO](e)
         case Right(attrs) =>
           if attrs.isDirectory then Stream.raiseError[IO](WebDavError.Forbidden(s"不能读取目录: $path"))
-          else readNoFollow(target)
+          else readHandle(target)
       }
     }
 
-  /** 以 NOFOLLOW 打开句柄：属性检查与真正打开之间被换成符号链接时直接失败，
-    * 不会顺着链接把挂载根之外的内容读出去。
+  /** follow-symlinks=false 时用 NOFOLLOW 打开句柄；开启时先解析到根内的真实路径，再用 NOFOLLOW 打开，
+    * 防止检查与打开之间被换成指向根外的链接。
     */
-  private def readNoFollow(target: java.nio.file.Path): Stream[IO, Byte] =
+  private def readHandle(target: java.nio.file.Path): Stream[IO, Byte] =
     Stream
       .resource(
-        Resource.make(
-          IO
-            .blocking(
+        Resource
+          .make(
+            IO.blocking {
+              val openTarget =
+                if followSymlinks then
+                  val real = target.toRealPath()
+                  if !real.startsWith(realRoot) then
+                    throw WebDavError.Forbidden("解析后的真实路径超出挂载根目录")
+                  real
+                else target
               Files.newByteChannel(
-                target,
+                openTarget,
                 Set[OpenOption](StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).asJava
               )
-            )
-            .adaptError {
+            }.adaptError {
               case _: NoSuchFileException =>
                 WebDavError.NotFound(s"资源不存在: ${target.getFileName}")
               case e: IOException =>
                 WebDavError.Forbidden(s"无法打开文件（可能已被替换为符号链接）: ${e.getMessage}")
             }
-        )(channel => IO.blocking(channel.close()))
+          )(channel => IO.blocking(channel.close()))
       )
       .flatMap { channel =>
+        val buffer = ByteBuffer.allocate(ChunkSize)
         Stream
-          .repeatEval(IO.blocking(readChunk(channel)))
+          .repeatEval(IO.blocking(readChunk(channel, buffer)))
           .takeWhile(_.isDefined)
           .flatMap(chunk => Stream.chunk(Chunk.array(chunk.get)))
       }
 
-  private def readChunk(channel: SeekableByteChannel): Option[Array[Byte]] =
-    val buffer = ByteBuffer.allocate(ChunkSize)
-    if channel.read(buffer) <= 0 then None
-    else Some(buffer.array().take(buffer.position()))
+  private def readChunk(channel: SeekableByteChannel, buffer: ByteBuffer): Option[Array[Byte]] =
+    buffer.clear()
+    val count = channel.read(buffer)
+    if count <= 0 then None
+    else
+      val bytes = new Array[Byte](buffer.position())
+      buffer.flip()
+      buffer.get(bytes)
+      Some(bytes)
 
   def write(path: String, data: Stream[IO, Byte], maxBytes: Long): IO[Unit] =
-    withPathLock(path) {
+    withPathLocks(List(path)) {
       for
         target <- resolve(path)
-        parent = Option(target.getParent).getOrElse(realRoot)
+        effective <- effectiveWriteTarget(target)
+        parent = Option(effective.getParent).getOrElse(realRoot)
+        _ <- IO
+          .blocking(Files.isDirectory(effective, LinkOption.NOFOLLOW_LINKS))
+          .flatMap { isDirectory =>
+            IO.raiseWhen(isDirectory)(WebDavError.Conflict(s"目标已存在目录: $path"))
+          }
         _ <- IO
           .blocking(Files.isDirectory(parent))
           .flatMap(IO.raiseUnless(_)(WebDavError.Conflict(s"父目录不存在: $path")))
@@ -119,13 +161,13 @@ final class LocalStorage private (
           .through(Fs2Files[IO].writeAll(Fs2Path.fromNioPath(tmp), Flags.Write))
           .compile
           .drain
-          .flatMap(_ => IO.blocking(replaceAtomically(tmp, target)))
+          .flatMap(_ => IO.blocking(replaceAtomically(tmp, effective)))
           .guarantee(IO.blocking(Files.deleteIfExists(tmp)).void.attempt.void)
       yield ()
     }
 
   def createDirectory(path: String): IO[Unit] =
-    withPathLock(path) {
+    withPathLocks(List(path)) {
       for
         target <- resolve(path)
         _ <- IO
@@ -140,12 +182,15 @@ final class LocalStorage private (
     }
 
   def delete(path: String): IO[Unit] =
-    withPathLock(path) {
+    withPathLocks(List(path)) {
       for
         target <- resolve(path)
         _ <- IO.raiseWhen(target == realRoot)(WebDavError.Forbidden("不能删除挂载根目录"))
         _ <- IO
-          .blocking(deleteRecursively(target))
+          .blocking {
+            if Files.isSymbolicLink(target) then Files.delete(target)
+            else deleteRecursively(target)
+          }
           .recoverWith { case _: NoSuchFileException =>
             IO.raiseError(WebDavError.NotFound(s"资源不存在: $path"))
           }
@@ -153,14 +198,15 @@ final class LocalStorage private (
     }
 
   def copy(source: String, target: String, overwrite: Boolean): IO[Unit] =
-    withPathLock(target) {
+    withPathLocks(List(source, target)) {
       for
         src <- resolve(source)
         dst <- resolve(target)
         _ <- IO.raiseWhen(src == dst)(WebDavError.Forbidden("源和目标相同"))
         _ <- IO.raiseWhen(dst == realRoot)(WebDavError.Forbidden("不能覆盖挂载根目录"))
         _ <- IO.raiseWhen(dst.startsWith(src))(WebDavError.Conflict("目标不能位于源目录内部"))
-        exists <- IO.blocking(Files.exists(dst))
+        _ <- IO.raiseWhen(src.startsWith(dst))(WebDavError.Conflict("源不能位于目标目录内部"))
+        exists <- IO.blocking(Files.exists(dst, LinkOption.NOFOLLOW_LINKS))
         _ <- IO.raiseWhen(exists && !overwrite)(WebDavError.PreconditionFailed("目标已存在且不允许覆盖"))
         _ <- IO
           .blocking(copyReplacing(src, dst))
@@ -171,7 +217,7 @@ final class LocalStorage private (
     }
 
   def move(source: String, target: String, overwrite: Boolean): IO[Unit] =
-    withPathLock(target) {
+    withPathLocks(List(source, target)) {
       for
         src <- resolve(source)
         dst <- resolve(target)
@@ -179,15 +225,64 @@ final class LocalStorage private (
         _ <- IO.raiseWhen(src == dst)(WebDavError.Forbidden("源和目标相同"))
         _ <- IO.raiseWhen(dst == realRoot)(WebDavError.Forbidden("不能覆盖挂载根目录"))
         _ <- IO.raiseWhen(dst.startsWith(src))(WebDavError.Conflict("目标不能位于源目录内部"))
-        exists <- IO.blocking(Files.exists(dst))
+        _ <- IO.raiseWhen(src.startsWith(dst))(WebDavError.Conflict("源不能位于目标目录内部"))
+        exists <- IO.blocking(Files.exists(dst, LinkOption.NOFOLLOW_LINKS))
         _ <- IO.raiseWhen(exists && !overwrite)(WebDavError.PreconditionFailed("目标已存在且不允许覆盖"))
         _ <- IO
-          .blocking(replaceExistingTarget(dst)(replaceAtomically(src, dst)))
+          .blocking(moveReplacing(src, dst))
           .recoverWith { case _: NoSuchFileException =>
             IO.raiseError(WebDavError.NotFound(s"源资源不存在: $source"))
           }
       yield ()
     }
+
+  override def createEmptyIfAbsent(path: String): IO[Boolean] =
+    withPathLocks(List(path)) {
+      for
+        target <- resolve(path)
+        created <- IO
+          .blocking {
+            val options = Set[OpenOption](StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+            try
+              val channel = Files.newByteChannel(target, options.asJava)
+              channel.close()
+              true
+            catch case _: FileAlreadyExistsException => false
+          }
+          .recoverWith {
+            case _: NoSuchFileException =>
+              IO.raiseError(WebDavError.Conflict(s"父目录不存在: $path"))
+            case e: IOException =>
+              IO.raiseError(WebDavError.Internal(s"创建空资源失败: ${e.getMessage}"))
+          }
+        _ <- IO.whenA(created)(IO.blocking(assertInsideBlocking(target)))
+      yield created
+    }
+
+  private def moveReplacing(src: java.nio.file.Path, dst: java.nio.file.Path): Unit =
+    if followSymlinks && Files.isSymbolicLink(src) then
+      val realSrc = src.toRealPath()
+      if !realSrc.startsWith(realRoot) then throw WebDavError.Forbidden("解析后的真实路径超出挂载根目录")
+      replaceExistingTarget(dst)(replaceAtomically(realSrc, dst))
+      // 移动真实目标后清理源位置的别名，避免留下悬空符号链接
+      try Files.deleteIfExists(src)
+      catch case NonFatal(_) => ()
+    else replaceExistingTarget(dst)(replaceAtomically(src, dst))
+
+  /** 开启 follow-symlinks 时，写入符号链接指向的真实文件而不是替换链接本身。 */
+  private def effectiveWriteTarget(target: java.nio.file.Path): IO[java.nio.file.Path] =
+    if !followSymlinks then IO.pure(target)
+    else
+      IO.blocking {
+        if Files.isSymbolicLink(target) then
+          val real = target.toRealPath()
+          if !real.startsWith(realRoot) then throw WebDavError.Forbidden("解析后的真实路径超出挂载根目录")
+          real
+        else target
+      }.adaptError {
+        case _: NoSuchFileException => WebDavError.Forbidden("无法解析真实路径（可能是悬空链接）")
+        case e: IOException         => WebDavError.Forbidden(s"无法解析真实路径: ${e.getMessage}")
+      }
 
   private def resolve(path: String): IO[java.nio.file.Path] =
     val target = if path.isEmpty then realRoot else realRoot.resolve(path).normalize()
@@ -202,9 +297,12 @@ final class LocalStorage private (
     val steps = (1 to relative.getNameCount).map(i => realRoot.resolve(relative.subpath(0, i))).toList
     steps.foldLeft(IO.unit) { (acc, step) =>
       acc.flatMap { _ =>
-        IO
-          .blocking(Files.isSymbolicLink(step))
-          .flatMap(IO.raiseWhen(_)(WebDavError.Forbidden(s"禁止访问符号链接: ${step.getFileName}")))
+        IO.blocking {
+          if Files.exists(step, LinkOption.NOFOLLOW_LINKS) then
+            val attrs = Files.readAttributes(step, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS)
+            attrs.isSymbolicLink || attrs.isOther
+          else false
+        }.flatMap(IO.raiseWhen(_)(WebDavError.Forbidden(s"禁止访问符号链接或类似链接的特殊文件: ${step.getFileName}")))
       }
     }
 
@@ -273,13 +371,6 @@ final class LocalStorage private (
       }
     }
 
-  /** 按路径分片加锁：同一路径的写操作串行，配合"临时文件 + 原子替换"保证并发 PUT 只可能留下某一次完整写入；
-    * 锁只覆盖单个目标路径且不嵌套，因此不会死锁。
-    */
-  private def withPathLock[A](path: String)(fa: IO[A]): IO[A] =
-    val permit = writeLocks(math.floorMod(path.hashCode, writeLocks.size))
-    Resource.make(permit.acquire)(_ => permit.release).use(_ => fa)
-
   /** 新建的临时/备份路径同样要复核真实路径，防止父目录在检查之后被换成链接。 */
   private def assertInsideBlocking(path: java.nio.file.Path): Unit =
     val real = path.toRealPath()
@@ -302,12 +393,12 @@ final class LocalStorage private (
         action
       catch
         case error: Throwable =>
-          try Files.move(backup, target)
-          catch case _: Throwable => ()
+          try Files.move(backup, target, StandardCopyOption.REPLACE_EXISTING)
+          catch case NonFatal(_) => ()
           throw error
       // 动作已成功，清理备份失败不再回滚，否则会用旧内容盖掉新内容
       try deleteRecursively(backup)
-      catch case _: Throwable => ()
+      catch case NonFatal(_) => ()
 
   /** COPY 的覆盖语义要求目标视为不存在：先拷到同目录临时路径，再整体替换目标。 */
   private def copyReplacing(src: java.nio.file.Path, dst: java.nio.file.Path): Unit =
@@ -319,10 +410,10 @@ final class LocalStorage private (
     finally
       if Files.exists(staging, LinkOption.NOFOLLOW_LINKS) then
         try deleteRecursively(staging)
-        catch case _: Throwable => ()
+        catch case NonFatal(_) => ()
 
   private def deleteRecursively(target: java.nio.file.Path): Unit =
-    if Files.isDirectory(target) then
+    if Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS) then
       Files.walkFileTree(
         target,
         new SimpleFileVisitor[java.nio.file.Path]:
@@ -337,37 +428,59 @@ final class LocalStorage private (
       )
     else Files.delete(target)
 
+  /** 递归复制按节点类型显式分派：普通文件、目录、符号链接、特殊文件；
+    * follow-symlinks=false 时遇到任何符号链接都拒绝，开启时只跟随根目录内部的目标并检测目录环路。
+    */
   private def copyRecursively(src: java.nio.file.Path, dst: java.nio.file.Path): Unit =
-    if Files.isDirectory(src) then
-      Files.createDirectories(dst)
-      val stream = Files.walk(src)
+    val visited = scala.collection.mutable.Set.empty[java.nio.file.Path]
+
+    def canonical(path: java.nio.file.Path): java.nio.file.Path =
+      val real = path.toRealPath()
+      if !real.startsWith(realRoot) then throw WebDavError.Forbidden("符号链接指向挂载根目录之外")
+      real
+
+    def copyResolved(real: java.nio.file.Path, to: java.nio.file.Path): Unit =
+      val attrs = Files.readAttributes(real, classOf[BasicFileAttributes])
+      if attrs.isDirectory then copyDirectory(real, to)
+      else if attrs.isRegularFile then Files.copy(real, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES)
+      else throw WebDavError.Forbidden(s"不支持复制特殊文件: ${real.getFileName}")
+
+    def copyDirectory(dir: java.nio.file.Path, to: java.nio.file.Path): Unit =
+      val identity = canonical(dir)
+      if visited.contains(identity) then throw WebDavError.Conflict("符号链接形成目录环路，无法复制")
+      visited += identity
+      Files.createDirectories(to)
+      val stream = Files.list(dir)
       try
-        stream.iterator().asScala.filter(_ != src).foreach { current =>
-          val out = dst.resolve(src.relativize(current))
-          if Files.isDirectory(current) then Files.createDirectories(out)
-          else
-            Files.copy(
-              current,
-              out,
-              StandardCopyOption.REPLACE_EXISTING,
-              StandardCopyOption.COPY_ATTRIBUTES,
-              LinkOption.NOFOLLOW_LINKS
-            )
+        stream.iterator().asScala.foreach { child =>
+          copyNode(child, to.resolve(child.getFileName.toString))
         }
       finally stream.close()
-    else
-      Files.copy(
-        src,
-        dst,
-        StandardCopyOption.REPLACE_EXISTING,
-        StandardCopyOption.COPY_ATTRIBUTES,
-        LinkOption.NOFOLLOW_LINKS
-      )
+
+    def copyNode(from: java.nio.file.Path, to: java.nio.file.Path): Unit =
+      val attrs = Files.readAttributes(from, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS)
+      if attrs.isSymbolicLink then
+        if !followSymlinks then throw WebDavError.Forbidden(s"禁止复制符号链接: ${from.getFileName}")
+        else copyResolved(canonical(from), to)
+      else if attrs.isDirectory then copyDirectory(from, to)
+      else if attrs.isRegularFile then
+        Files.copy(
+          from,
+          to,
+          StandardCopyOption.REPLACE_EXISTING,
+          StandardCopyOption.COPY_ATTRIBUTES,
+          LinkOption.NOFOLLOW_LINKS
+        )
+      else if attrs.isOther && followSymlinks then
+        // Windows junction 在 NOFOLLOW 下表现为 isOther；开启跟随时按真实目标的类型处理
+        copyResolved(canonical(from), to)
+      else throw WebDavError.Forbidden(s"禁止复制符号链接或特殊文件: ${from.getFileName}")
+
+    copyNode(src, dst)
 
 object LocalStorage:
 
   private val ChunkSize = 64 * 1024
-  private val LockStripes = 64
 
   private val ExtensionTypes = Map(
     "txt" -> "text/plain; charset=utf-8",
@@ -409,8 +522,8 @@ object LocalStorage:
           .blocking(real.toFile.canRead && real.toFile.canWrite)
           .flatMap(IO.raiseUnless(_)(new IllegalStateException(s"挂载目录缺少读写权限: $real")))
         _ <- log.info(s"挂载 ${mount.path} -> $real (只读=${mount.readOnly})")
-        locks <- (1 to LockStripes).toVector.traverse(_ => Semaphore[IO](1))
-      yield new LocalStorage(real, config.followSymlinks, locks)
+        locks <- PathLocks.create
+      yield new LocalStorage(real, config.followSymlinks, config.maxPropfindEntries, locks)
     }
 
   private def etagOf(attrs: BasicFileAttributes): String =

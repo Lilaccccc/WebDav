@@ -2,6 +2,9 @@ package com.example.webdav.protocol
 
 import com.example.webdav.storage.PathResolver
 
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+
 /** RFC 4918 §10.4 的 If 头：一个或多个 List，List 内条件是"与"，List 之间是"或"。 */
 final case class IfHeader(lists: List[IfList]):
 
@@ -9,22 +12,17 @@ final case class IfHeader(lists: List[IfList]):
   def submittedTokens: Set[String] =
     lists.flatMap(_.conditions).collect { case IfCondition(_, IfConditionKind.LockToken(token)) => token }.toSet
 
+  /** Untagged List 作用于 Request-URI；Tagged List 只作用于标签对应的资源，其他资源的标签不参与判断。 */
   def evaluate(path: String, etag: Option[String], lockTokens: Set[String]): Boolean =
-    lists.exists { list =>
-      list.tag match
-        case None => list.allMatch(etag, lockTokens)
-        case Some(tag) =>
-          if ResourceTags.matches(tag, path) then list.allMatch(etag, lockTokens)
-          else list.allMatch(None, Set.empty) // 未映射的 URL：视为存在但没有该状态
+    val applicable = lists.filter { list =>
+      list.tag.isEmpty || list.tag.exists(tag => ResourceTags.matches(tag, path))
     }
+    applicable.isEmpty || applicable.exists(_.allMatch(etag, lockTokens))
 
-  /** COPY/MOVE 的目标不是 Request-URI，无标签的 List 不适用于它；全是无标签时视为不约束。 */
+  /** COPY/MOVE 的目标不是 Request-URI：只有标签匹配目标资源的 List 才适用于目标。 */
   def evaluateForDestination(path: String, etag: Option[String], lockTokens: Set[String]): Boolean =
-    if lists.forall(_.tag.isEmpty) then true
-    else
-      lists.exists { list =>
-        list.tag.exists(tag => ResourceTags.matches(tag, path)) && list.allMatch(etag, lockTokens)
-      }
+    val applicable = lists.filter(list => list.tag.exists(tag => ResourceTags.matches(tag, path)))
+    applicable.isEmpty || applicable.exists(_.allMatch(etag, lockTokens))
 
 final case class IfList(tag: Option[String], conditions: List[IfCondition]):
   def allMatch(etag: Option[String], lockTokens: Set[String]): Boolean =
@@ -40,6 +38,10 @@ final case class IfCondition(negated: Boolean, condition: IfConditionKind)
 enum IfConditionKind:
   case LockToken(token: String)
   case EntityTag(etag: String)
+
+enum IfRange:
+  case EntityTag(tag: String)
+  case Date(instant: Instant)
 
 object IfHeader:
 
@@ -145,8 +147,14 @@ object ResourceTags:
 
 object Etags:
 
+  /** 强比较：任一标签带 W/ 弱前缀都不相等（RFC 9110 §8.8.3.2）。 */
+  def strongEquals(a: String, b: String): Boolean =
+    !isWeak(a) && !isWeak(b) && opaque(a) == opaque(b)
+
   /** 弱比较：忽略 W/ 前缀，只比较不透明标签内容。 */
   def weakEquals(a: String, b: String): Boolean = opaque(a) == opaque(b)
+
+  private def isWeak(tag: String): Boolean = tag.trim.startsWith("W/")
 
   private def opaque(tag: String): String =
     val trimmed = tag.trim
@@ -155,20 +163,65 @@ object Etags:
 
 object ConditionalHeaders:
 
-  /** 解析 If-Match / If-None-Match；"*" 表示"任意实体"。 */
+  /** 解析 If-Match / If-None-Match；"*" 表示"任意实体"。
+    * opaque-tag 允许出现逗号，因此只在引号外的逗号处切分。
+    */
   def parseEntityTags(raw: String): Set[String] =
-    raw.split(",").map(_.trim).filter(_.nonEmpty).toSet
+    val tags = Set.newBuilder[String]
+    var i = 0
+    val n = raw.length
+    while i < n do
+      while i < n && (raw.charAt(i).isWhitespace || raw.charAt(i) == ',') do i += 1
+      if i < n then
+        val start = i
+        if raw.regionMatches(false, i, "W/", 0, 2) then i += 2
+        if i < n && raw.charAt(i) == '"' then
+          val close = raw.indexOf('"', i + 1)
+          if close >= 0 then
+            i = close + 1
+            tags += raw.substring(start, i).trim
+          else
+            tags += raw.substring(start).trim
+            i = n
+        else
+          val comma = raw.indexOf(',', i)
+          val end = if comma < 0 then n else comma
+          val token = raw.substring(i, end).trim
+          if token.nonEmpty then tags += token
+          i = end
+      while i < n && raw.charAt(i) != ',' do i += 1
+    tags.result().filter(_.nonEmpty)
 
   def ifMatchFails(header: Option[Set[String]], currentEtag: Option[String], exists: Boolean): Boolean =
     header match
       case None => false
       case Some(tags) =>
         if tags.contains("*") then !exists
-        else !(exists && currentEtag.exists(current => tags.exists(tag => Etags.weakEquals(current, tag))))
+        else !(exists && currentEtag.exists(current => tags.exists(tag => Etags.strongEquals(current, tag))))
 
   def ifNoneMatchFails(header: Option[Set[String]], currentEtag: Option[String], exists: Boolean): Boolean =
-    header match
-      case None => false
-      case Some(tags) =>
-        if tags.contains("*") then exists
-        else exists && currentEtag.exists(current => tags.exists(tag => Etags.weakEquals(current, tag)))
+    ifNoneMatchMatches(header, currentEtag, exists)
+
+  def ifNoneMatchMatches(header: Option[Set[String]], currentEtag: Option[String], exists: Boolean): Boolean =
+    header.exists { tags =>
+      if tags.contains("*") then exists
+      else exists && currentEtag.exists(current => tags.exists(tag => Etags.weakEquals(current, tag)))
+    }
+
+  /** If-Unmodified-Since：资源的最后修改时间晚于给定日期时失败。 */
+  def ifUnmodifiedSinceFails(header: Option[Instant], lastModified: Option[Instant], exists: Boolean): Boolean =
+    header.exists { date =>
+      exists && lastModified.exists(lm => lm.truncatedTo(ChronoUnit.SECONDS).isAfter(date))
+    }
+
+  /** If-Modified-Since：资源未在给定日期之后修改时命中（返回 304）。 */
+  def ifModifiedSinceNotModified(header: Option[Instant], lastModified: Option[Instant], exists: Boolean): Boolean =
+    header.exists { date =>
+      exists && lastModified.exists(lm => !lm.truncatedTo(ChronoUnit.SECONDS).isAfter(date))
+    }
+
+  /** If-Range：实体标签按强比较，日期按最后修改时间不晚于给定日期判定。 */
+  def ifRangeMatches(ifRange: IfRange, etag: String, lastModified: Instant): Boolean =
+    ifRange match
+      case IfRange.EntityTag(tag) => Etags.strongEquals(etag, tag)
+      case IfRange.Date(date)     => !lastModified.truncatedTo(ChronoUnit.SECONDS).isAfter(date)

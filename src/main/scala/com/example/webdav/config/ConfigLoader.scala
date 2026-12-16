@@ -47,6 +47,12 @@ object ConfigLoader:
       Option.when(config.storage.maxFileSize < 1)("storage.max-file-size 必须大于 0"),
       Option.when(config.storage.maxPropfindEntries < 1)("storage.max-propfind-entries 必须大于 0"),
       Option.when(config.storage.maxXmlBytes < 1)("storage.max-xml-size 必须大于 0"),
+      Option.when(config.storage.maxPropertiesPerResource < 1)("storage.max-properties-per-resource 必须大于 0"),
+      Option.when(config.storage.maxPropertyBytes < 1)("storage.max-property-size 必须大于 0"),
+      Option.when(config.storage.maxPropertiesBytes < 1)("storage.max-properties-size 必须大于 0"),
+      Option.when(config.storage.maxPropertyBytes > config.storage.maxPropertiesBytes)(
+        "storage.max-property-size 不能大于 storage.max-properties-size"
+      ),
       Option.when(config.mounts.isEmpty)("至少需要配置一个 mount"),
       Option.when(config.protocol.enabledMethods.isEmpty)("protocol.enabled-methods 不能为空"),
       Option.when(!config.protocol.enabledMethods.subsetOf(ProtocolConfig.AllMethods))(

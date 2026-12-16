@@ -57,6 +57,9 @@ object ConfigReaders:
       followSymlinks <- atOr[Boolean](cur, "follow-symlinks", false)
       maxPropfindEntries <- atOr[Int](cur, "max-propfind-entries", 10000)
       maxXmlBytes <- sizeAt(cur, "max-xml-size", 1024L * 1024)
+      maxPropertiesPerResource <- atOr[Int](cur, "max-properties-per-resource", 1000)
+      maxPropertyBytes <- sizeAt(cur, "max-property-size", 64L * 1024)
+      maxPropertiesBytes <- sizeAt(cur, "max-properties-size", 256L * 1024)
     yield StorageConfig(
       maxFileSize,
       allowCreate,
@@ -64,7 +67,10 @@ object ConfigReaders:
       allowOverwrite,
       followSymlinks,
       maxPropfindEntries,
-      maxXmlBytes
+      maxXmlBytes,
+      maxPropertiesPerResource,
+      maxPropertyBytes,
+      maxPropertiesBytes
     )
   }
 

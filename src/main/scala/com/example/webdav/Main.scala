@@ -4,11 +4,11 @@ import cats.effect.{ExitCode, IO, IOApp, Resource}
 import cats.syntax.all.*
 import ch.qos.logback.classic.{Level, Logger as LogbackLogger}
 import com.example.webdav.auth.Authenticator
-import com.example.webdav.config.ConfigLoader
+import com.example.webdav.config.{ConfigLoader, StorageConfig}
 import com.example.webdav.lock.LockManager
 import com.example.webdav.protocol.{MountRuntime, WebDavHandler}
 import com.example.webdav.server.{AccessLog, WebDavServer}
-import com.example.webdav.storage.{FilePropertyStore, LocalStorage, PathResolver}
+import com.example.webdav.storage.{FilePropertyStore, LocalStorage, PathResolver, PropertyLimits}
 import org.slf4j.LoggerFactory
 import org.typelevel.log4cats.slf4j.Slf4jLogger
 
@@ -27,7 +27,7 @@ object Main extends IOApp:
       log = Slf4jLogger.getLogger[IO]
       mounts <- config.mounts.traverse { mount =>
         LocalStorage.resource(mount, config.storage, log).flatMap { storage =>
-          Resource.eval(FilePropertyStore.create(storage.realRoot)).map { props =>
+          Resource.eval(FilePropertyStore.create(storage.realRoot, propertyLimits(config.storage))).map { props =>
             mount.path -> MountRuntime(storage, props)
           }
         }
@@ -51,3 +51,11 @@ object Main extends IOApp:
     LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME) match
       case logback: LogbackLogger => logback.setLevel(Level.toLevel(level, Level.INFO))
       case _                      => ()
+
+  private def propertyLimits(storage: StorageConfig): PropertyLimits =
+    PropertyLimits(
+      maxPerResource = storage.maxPropertiesPerResource,
+      maxPropertyBytes = storage.maxPropertyBytes,
+      maxTotalBytes = storage.maxPropertiesBytes,
+      maxMetadataBytes = math.max(1024L * 1024, storage.maxPropertiesBytes * 2)
+    )

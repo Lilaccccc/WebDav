@@ -13,7 +13,8 @@ trait LockManager:
   /** timeout 为 None 时使用配置的默认值；实际时长会被裁剪到 max-timeout 以内。 */
   def lock(path: String, owner: Option[String], depth: Depth, timeout: Option[FiniteDuration]): IO[LockInfo]
 
-  def refresh(token: String, timeout: Option[FiniteDuration]): IO[LockInfo]
+  /** 刷新直接加在 path 上的锁；令牌必须属于该路径上的锁。 */
+  def refresh(path: String, token: String, timeout: Option[FiniteDuration]): IO[LockInfo]
 
   def unlock(path: String, token: String): IO[Unit]
 
@@ -44,7 +45,7 @@ object DisabledLockManager extends LockManager:
   def lock(path: String, owner: Option[String], depth: Depth, timeout: Option[FiniteDuration]): IO[LockInfo] =
     unsupported
 
-  def refresh(token: String, timeout: Option[FiniteDuration]): IO[LockInfo] = unsupported
+  def refresh(path: String, token: String, timeout: Option[FiniteDuration]): IO[LockInfo] = unsupported
 
   def unlock(path: String, token: String): IO[Unit] = unsupported
 
@@ -81,20 +82,27 @@ final class InMemoryLockManager private (
       )
     yield result
 
-  def refresh(token: String, timeout: Option[FiniteDuration]): IO[LockInfo] =
+  def refresh(path: String, token: String, timeout: Option[FiniteDuration]): IO[LockInfo] =
     for
       now <- IO.realTimeInstant
       outcome <- ref.modify { locks =>
         val alive = purgeExpired(locks, now)
-        alive.values.find(_.token == token) match
-          case None => (alive, None)
-          case Some(existing) =>
+        alive.get(path) match
+          case Some(existing) if existing.token == token =>
             val updated = existing.copy(expiresAt = now.plusMillis(effectiveTimeout(timeout).toMillis))
-            (alive.updated(updated.path, updated), Some(updated))
+            (alive.updated(path, updated), Right(updated))
+          case Some(_) =>
+            (
+              alive,
+              Left(WebDavError.PreconditionFailed("锁令牌与当前资源上的锁不匹配", Some("lock-token-matches-request-uri")))
+            )
+          case None =>
+            (
+              alive,
+              Left(WebDavError.PreconditionFailed("锁令牌无效、已过期或不属于当前资源", Some("lock-token-submitted")))
+            )
       }
-      result <- outcome.fold(
-        IO.raiseError[LockInfo](WebDavError.PreconditionFailed("锁令牌无效或已过期", Some("lock-token-submitted")))
-      )(info => IO.pure(info))
+      result <- IO.fromEither(outcome)
     yield result
 
   /** 只能解除直接加在 Request-URI 上的锁；只被祖先深度锁覆盖时按 RFC 4918 §9.11 返回 409。 */

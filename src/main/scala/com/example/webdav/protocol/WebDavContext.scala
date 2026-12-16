@@ -6,7 +6,7 @@ import com.example.webdav.auth.Principal
 import com.example.webdav.config.{AppConfig, MountConfig, Permission}
 import com.example.webdav.error.WebDavError
 import com.example.webdav.lock.{LockInfo, LockManager}
-import com.example.webdav.storage.{FileResource, PathResolver, PropertyStore, Storage}
+import com.example.webdav.storage.{CoordinatedResourceOperations, FileResource, PathResolver, PropertyStore, ResourceOperations, Storage}
 import fs2.Stream
 import org.http4s.{Request, Response}
 import org.typelevel.log4cats.Logger
@@ -28,6 +28,8 @@ final case class WebDavContext(
     log: Logger[IO],
     resolver: PathResolver
 ):
+
+  val ops: ResourceOperations = new CoordinatedResourceOperations(storage, props)
 
   def maxFileSize: Long = mount.effectiveMaxFileSize(config.storage)
 
@@ -93,17 +95,24 @@ final case class WebDavContext(
   def checkConditionalWrite(current: Option[FileResource]): IO[Unit] =
     val exists = current.isDefined
     val etag = current.map(_.etag)
+    val lastModified = current.map(_.lastModified)
     IO.raiseWhen(ConditionalHeaders.ifMatchFails(headers.ifMatch, etag, exists))(
       WebDavError.PreconditionFailed("If-Match 条件不成立")
+    ) *> IO.raiseWhen(
+      headers.ifMatch.isEmpty &&
+        ConditionalHeaders.ifUnmodifiedSinceFails(headers.ifUnmodifiedSince, lastModified, exists)
+    )(
+      WebDavError.PreconditionFailed("If-Unmodified-Since 条件不成立")
     ) *> IO.raiseWhen(ConditionalHeaders.ifNoneMatchFails(headers.ifNoneMatch, etag, exists))(
       WebDavError.PreconditionFailed("If-None-Match 条件不成立")
     )
 
-  /** Destination 可能是绝对 URL 或路径；统一取出路径部分后交给 PathResolver，跨挂载点由调用方判定。 */
+  /** Destination 可能是绝对 URL 或路径；校验绝对 URL 的 scheme/host/port 后再交给 PathResolver。 */
   def resolveDestination(raw: String): IO[DestinationTarget] =
     IO.fromEither(
       DestinationHeader
-        .pathOf(raw)
+        .parse(raw)
+        .flatMap(parsed => DestinationHeader.validateAuthority(parsed, request).map(_ => parsed.path))
         .flatMap(resolver.resolve)
         .map(resolved => DestinationTarget(resolved.mount, resolved.storagePath, resolved.webdavPath))
     )
@@ -115,19 +124,95 @@ final case class DestinationTarget(mount: MountConfig, storagePath: String, webd
 
 object DestinationHeader:
 
-  def pathOf(raw: String): Either[WebDavError, String] =
+  final case class Parsed(
+      path: String,
+      scheme: Option[String],
+      host: Option[String],
+      port: Option[Int]
+  )
+
+  def parse(raw: String): Either[WebDavError, Parsed] =
     val trimmed = raw.trim
-    val schemeIdx = trimmed.indexOf("://")
-    val withPath =
-      if schemeIdx > 0 then
-        val afterScheme = trimmed.substring(schemeIdx + 3)
-        val slash = afterScheme.indexOf('/')
-        if slash < 0 then "/" else afterScheme.substring(slash)
-      else trimmed
-    val withoutFragment = withPath.split("#", 2)(0)
-    val withoutQuery = withoutFragment.split("\\?", 2)(0)
-    if !withoutQuery.startsWith("/") then Left(WebDavError.BadRequest(s"非法的 Destination 头: $raw"))
-    else Right(withoutQuery)
+    if trimmed.isEmpty then Left(WebDavError.BadRequest(s"非法的 Destination 头: $raw"))
+    else
+      org.http4s.Uri.fromString(trimmed) match
+        case Left(_) => Left(WebDavError.BadRequest(s"非法的 Destination 头: $raw"))
+        case Right(uri) =>
+          val rawPath = uri.path.renderString
+          val path = if rawPath.isEmpty then "/" else rawPath
+          val absolute = uri.scheme.isDefined || uri.authority.isDefined
+          if !path.startsWith("/") then Left(WebDavError.BadRequest(s"非法的 Destination 头: $raw"))
+          else if !absolute then Right(Parsed(path, None, None, None))
+          else
+            for
+              authority <- Either.fromOption(
+                uri.authority,
+                WebDavError.BadRequest(s"Destination 绝对 URL 缺少主机: $raw")
+              )
+              scheme <- Either.fromOption(
+                uri.scheme.map(_.value.toLowerCase),
+                WebDavError.BadRequest(s"Destination 绝对 URL 缺少协议: $raw")
+              )
+              _ <- Either.cond(
+                scheme == "http" || scheme == "https",
+                (),
+                WebDavError.BadGateway(s"不支持的 Destination 协议: $scheme")
+              )
+              _ <- Either.cond(
+                authority.userInfo.isEmpty,
+                (),
+                WebDavError.BadGateway("Destination 不允许包含用户信息")
+              )
+            yield Parsed(path, Some(scheme), Some(normalizeHost(authority.host.value)), authority.port)
+
+  /** 校验绝对 URL 的目标 authority 是否与当前服务一致；不一致按 RFC 4918 §10.3 返回 502。 */
+  def validateAuthority(parsed: Parsed, request: Request[IO]): Either[WebDavError, Unit] =
+    parsed.host match
+      case None => Right(())
+      case Some(destHost) =>
+        val destScheme = parsed.scheme.getOrElse("http")
+        val destPort = parsed.port.getOrElse(defaultPort(destScheme))
+        expectedAuthority(request) match
+          case Some((requestScheme, requestHost, requestPort)) =>
+            val effectiveScheme = requestScheme.getOrElse(destScheme)
+            val effectivePort = requestPort.getOrElse(defaultPort(effectiveScheme))
+            val hostMatches = normalizeHost(requestHost) == destHost
+            val schemeMatches = requestScheme.forall(_ == destScheme)
+            val portMatches = effectivePort == destPort
+            if hostMatches && schemeMatches && portMatches then Right(())
+            else Left(WebDavError.BadGateway(s"Destination 指向其他服务器: $destHost"))
+          case None =>
+            // 直接调用路由（无 Host 头且请求 URI 为相对路径）时，只接受回环地址且使用默认端口的目标
+            val portMatches = parsed.port.forall(port => port == defaultPort(destScheme))
+            if isLoopback(destHost) && portMatches then Right(())
+            else Left(WebDavError.BadGateway(s"Destination 指向其他服务器: $destHost"))
+
+  /** 兼容旧调用：只取路径部分，不做 authority 校验。 */
+  def pathOf(raw: String): Either[WebDavError, String] = parse(raw).map(_.path)
+
+  private def expectedAuthority(request: Request[IO]): Option[(Option[String], String, Option[Int])] =
+    val fromUri =
+      for
+        host <- request.uri.host
+      yield (request.uri.scheme.map(_.value.toLowerCase), host.value, request.uri.port)
+    fromUri.orElse {
+      request.headers.get[org.http4s.headers.Host].map { host =>
+        (None, host.host, host.port)
+      }
+    }
+
+  private def normalizeHost(raw: String): String =
+    raw.trim.toLowerCase.stripPrefix("[").stripSuffix("]")
+
+  private def defaultPort(scheme: String): Int =
+    if scheme == "https" then 443 else 80
+
+  private def isLoopback(host: String): Boolean =
+    val normalized = normalizeHost(host)
+    normalized == "localhost" ||
+      normalized == "::1" ||
+      normalized == "0:0:0:0:0:0:0:1" ||
+      normalized.startsWith("127.")
 
 object Bodies:
 
