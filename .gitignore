@@ -1,0 +1,35 @@
+# ---------- sbt / Scala 构建产物 ----------
+target/
+project/target/
+project/project/
+.bsp/
+.bloop/
+.metals/
+.scala-build/
+*.log
+logs/
+
+# ---------- 运行时数据 ----------
+# 默认挂载根目录（conf/application.conf 里 root = "./data"），服务启动时会自动创建
+data/
+# 死属性存储目录，位于每个挂载根目录下
+.webdav-props/
+
+# ---------- IDE ----------
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+out/
+
+# ---------- 本地覆盖配置（可能含明文密码，不要提交）----------
+.env
+*.local.conf
+
+# ---------- 操作系统 ----------
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# 注意：conf/ 是源码的一部分（既作外部可覆盖文件，也进 classpath 作为默认配置），不要忽略
