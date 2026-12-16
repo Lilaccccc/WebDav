@@ -134,16 +134,13 @@ object Bodies:
   /** 读入请求体，超过上限立刻中断，避免把超大 XML 或超大空请求体读进内存。 */
   def collect(stream: Stream[IO, Byte], max: Long): IO[Array[Byte]] =
     for
-      buffer <- IO.ref(new java.io.ByteArrayOutputStream())
+      out <- IO(new java.io.ByteArrayOutputStream())
       _ <- stream.chunks.evalMap { chunk =>
-        buffer.get.flatMap { out =>
-          if out.size().toLong + chunk.size.toLong > max then
-            IO.raiseError(WebDavError.PayloadTooLarge(s"请求体超过 $max 字节"))
-          else buffer.update(current => { current.write(chunk.toArray); current })
-        }
+        if out.size().toLong + chunk.size.toLong > max then
+          IO.raiseError(WebDavError.PayloadTooLarge(s"请求体超过 $max 字节"))
+        else IO.blocking(out.write(chunk.toArray))
       }.compile.drain
-      bytes <- buffer.get.map(_.toByteArray)
-    yield bytes
+    yield out.toByteArray
 
   def isBlank(bytes: Array[Byte]): Boolean =
     bytes.isEmpty || new String(bytes, java.nio.charset.StandardCharsets.UTF_8).trim.isEmpty

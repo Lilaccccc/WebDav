@@ -14,7 +14,8 @@ object AccessLog:
         routes.run(request).semiflatTap { (response: Response[IO]) =>
           IO.monotonic.flatMap { finished =>
             val millis = (finished - started).toMillis
-            log.info(s"${request.method.name} ${request.uri.renderString} -> ${response.status.code} (${millis}ms)")
+            // 只记路径不记 query，避免以后引入签名 URL / 临时令牌时把敏感参数写进日志
+            log.info(s"${request.method.name} ${request.uri.path.renderString} -> ${response.status.code} (${millis}ms)")
           }
         }
       }

@@ -25,15 +25,13 @@ object Main extends IOApp:
       config <- Resource.eval(ConfigLoader.load(configPath))
       _ <- Resource.eval(IO.blocking(applyLogLevel(config.logging.level)))
       log = Slf4jLogger.getLogger[IO]
-      mounts <- Resource.eval(
-        config.mounts.traverse { mount =>
-          LocalStorage.resource(mount, config.storage, log).use { storage =>
-            FilePropertyStore.create(storage.realRoot).map { props =>
-              mount.path -> MountRuntime(storage, props)
-            }
+      mounts <- config.mounts.traverse { mount =>
+        LocalStorage.resource(mount, config.storage, log).flatMap { storage =>
+          Resource.eval(FilePropertyStore.create(storage.realRoot)).map { props =>
+            mount.path -> MountRuntime(storage, props)
           }
         }
-      )
+      }
       _ <- Resource.eval(log.info(s"已加载挂载点: ${mounts.map(_._1).mkString(", ")}"))
       locks <- LockManager.resource(config.protocol.lock)
       auth <- Authenticator.resource(config.auth, log)

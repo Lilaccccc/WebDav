@@ -15,7 +15,6 @@ final case class AppConfig(
 final case class ServerConfig(
     host: String,
     port: Int,
-    gracefulShutdown: Boolean,
     shutdownTimeout: FiniteDuration,
     maxConnections: Int
 )

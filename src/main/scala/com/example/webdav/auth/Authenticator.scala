@@ -40,7 +40,12 @@ object Authenticator:
     for
       verify <- user.passwordHash match
         case Some(hashed) =>
-          IO.pure((candidate: String) => PasswordHash.verify(candidate, hashed))
+          IO.fromEither(
+            PasswordHash
+              .validate(hashed)
+              .left
+              .map(msg => new IllegalStateException(s"用户 ${user.username} 的 password-hash 非法: $msg"))
+          ).as((candidate: String) => PasswordHash.verify(candidate, hashed))
         case None =>
           user.passwordEnv match
             case Some(envName) =>

@@ -22,6 +22,11 @@ object CopyMoveHandler extends WebDavMethodHandler:
       )
       _ <- ctx.require(Permission.Read)
       _ <- ctx.requireWritable
+      // MOVE 会让源资源消失，等价于删除：必须具备 delete 权限并遵守全局 allow-delete
+      _ <- if isMove then ctx.require(Permission.Delete) else IO.unit
+      _ <- IO.raiseWhen(isMove && !ctx.config.storage.allowDelete)(
+        WebDavError.Forbidden("服务端禁止删除资源")
+      )
       source <- ctx.storage.stat(ctx.storagePath).flatMap {
         case Some(found) => IO.pure(found)
         case None        => IO.raiseError(WebDavError.NotFound(s"资源不存在: ${ctx.path}"))

@@ -26,7 +26,7 @@
 
 ```bash
 sbt compile        # 编译
-sbt test           # 32 个用例（配置校验 / 存储层 / 路由级集成）
+sbt test           # 44 个用例（配置校验 / XML 防护 / 属性存储 / 存储层 / 路由级集成）
 sbt run            # 使用 classpath 上的 conf/application.conf 启动
 sbt assembly       # 打包为 target/scala-3.10.1/scala-webdav-assembly-0.1.0.jar
 ```
@@ -58,7 +58,6 @@ webdav {
   server {
     host = "0.0.0.0"
     port = 8080                      # 或 ${?WEBDAV_PORT}
-    graceful-shutdown = true
     shutdown-timeout = "10s"
     max-connections = 256
   }
@@ -100,7 +99,7 @@ webdav {
 }
 ```
 
-- 密码哈希格式：`pbkdf2-sha256$迭代次数$盐(base64)$哈希(base64)`，用 JDK 自带 PBKDF2 实现，不引入额外依赖。
+- 密码哈希格式：`pbkdf2-sha256$迭代次数$盐(base64)$哈希(base64)`，用 JDK 自带 PBKDF2 实现，不引入额外依赖；启动时校验迭代次数（1 万–500 万）、盐长度（8–64 字节）与哈希长度（32 字节），避免异常配置把 CPU 打满。
 - 启动时会做配置校验（端口范围、未知方法名、重复/非法挂载路径、启用认证但无用户、密码来源冲突、引用不存在的挂载点、锁超时上限小于默认值、日志级别非法等），失败直接退出。
 - 大小与时长写成字符串（`"512MB"`、`"300s"`），由 `ConfigValues` 解析。
 
@@ -109,13 +108,13 @@ webdav {
 | 方法 | 关键行为 |
 | --- | --- |
 | `OPTIONS` | 返回 `DAV: 1,2`、`Allow`、`MS-Author-Via: DAV`；不需要认证 |
-| `GET` / `HEAD` | `ETag`、`Last-Modified`、`Accept-Ranges`、显式 `Content-Length`；`If-None-Match` 命中 304、`If-Match` 不匹配 412；`Range` 返回 206 + `Content-Range`，越界 416；集合返回 HTML 列表 |
+| `GET` / `HEAD` | `ETag`、`Last-Modified`、`Accept-Ranges`、显式 `Content-Length`；`If-None-Match` 命中 304、`If-Match` 不匹配 412；`Range` 返回 206 + `Content-Range`，越界 416；`getcontenttype` 按扩展名判定（不做系统 MIME 探测）；集合返回 HTML 列表 |
 | `PUT` | 集合上 405；`If` / `If-Match` / `If-None-Match: *` 条件；锁令牌校验（423）；`allow-create` / `allow-overwrite`；超过上限 413；201 / 204 |
 | `DELETE` | 需要 delete 权限；集合要求 `Depth: infinity`；同时清理死属性；204 |
 | `MKCOL` | 带请求体 415；已存在 405；父路径缺失 409；201 |
 | `PROPFIND` | 支持 `allprop` / `propname` / `prop`；缺省 `Depth: infinity`（RFC 4918 §9.1），`allow-infinite-depth=false` 时返回 403 + `propfind-finite-depth`；条目超限 507；逐条目 200 / 404 propstat |
-| `PROPPATCH` | 207 响应；`DAV:` 命名空间下的活属性只读，返回 403 + `cannot-modify-protected-property`；其余写入死属性 |
-| `COPY` / `MOVE` | `Destination` 必填（支持路径与绝对 URL）；跨挂载点 502；同一路径 403；`Overwrite: F` 且目标存在 412；`Depth: 0` 400；MOVE 需要源与目标锁令牌；死属性随拷贝/移动 |
+| `PROPPATCH` | 207 响应；`DAV:` 命名空间下的活属性只读，返回 403 + `cannot-modify-protected-property`；同一请求里的 set 与 remove 原子生效 |
+| `COPY` / `MOVE` | `Destination` 必填（支持路径与绝对 URL）；跨挂载点 502；同一路径 403；`Overwrite: F` 且目标存在 412；`Depth: 0` 400；MOVE 需要源与目标锁令牌、额外要求 delete 权限并遵守 `allow-delete`；覆盖时目标整体替换（先写临时路径再替换，失败回滚）；死属性随拷贝/移动 |
 | `LOCK` | 空请求体 = 刷新；只支持 exclusive + write（shared 返回 501）；资源不存在时创建 lock-null 资源；冲突 423 + `no-conflicting-lock`；响应带 `Lock-Token` |
 | `UNLOCK` | 204；无直接锁或令牌不匹配返回 409 + `lock-token-matches-request-uri` |
 
@@ -163,11 +162,15 @@ curl -s $A -X PROPFIND -H "Depth: 0" --data-binary '<?xml version="1.0" encoding
 
 ## 安全设计
 
-- 路径解析拒绝 `..`、反斜杠、NUL 与盘符前缀；写操作前再做真实路径校验（`toRealPath` 必须落在挂载根内），可拦截符号链接与 Windows junction 逃逸。
-- XML 解析使用禁用外部实体/DTD 的 SAX 配置，防御 XXE。
+- 路径解析拒绝 `..`、反斜杠、NUL、盘符前缀、编码斜杠（`%2F`）与非法 UTF-8 字节序列；写操作前再做真实路径校验（`toRealPath` 必须落在挂载根内），可拦截符号链接与 Windows junction 逃逸。
+- 读文件用 `Files.newByteChannel(..., NOFOLLOW_LINKS)` 打开句柄后再读，COPY 的源文件同样带 `NOFOLLOW_LINKS`：检查与真正打开之间被换成链接时直接失败，而不是读到挂载根之外。新建的临时/备份路径在改名后还会复核一次真实路径。
+- 同一路径的写操作（PUT / MKCOL / DELETE / COPY / MOVE 的目标）按路径分片加锁串行执行，配合"临时文件 + 原子替换"，并发写入只会留下某一次完整内容，不会出现半截文件；语义仍是 last-writer-wins。
+- XML 解析与请求体缓冲都放在 `IO.blocking` 中执行，不占用计算线程池。
+- XML 解析使用禁用外部实体/DTD 的 SAX 配置，防御 XXE；嵌套深度（64）与节点数（20000）限制在解析阶段生效，超限立即中断。
 - 请求体大小与写入大小双重限制，防止内存与磁盘被打满。
 - 密码比较使用常量时间比较；密码默认从环境变量读取，不落盘。
-- 已知局限：真实路径校验与后续文件操作之间存在极小的 TOCTOU 窗口；对高安全场景建议在专用用户下运行并配合操作系统级权限。
+- MOVE 会让源资源消失，因此额外要求 delete 权限并遵守全局 `allow-delete`。
+- 已知局限：`SecureDirectoryStream` 在 Windows 的 JDK 文件系统提供者上不存在，纯 Java 无法做到"基于目录句柄"的完全抗竞态；当前实现把窗口收窄到"校验 → 打开/创建"之间的一小段，高安全场景建议在专用用户下运行并配合操作系统级权限。
 
 ## 目录结构
 
@@ -187,7 +190,9 @@ src/main/scala/com/example/webdav/
   xml/                          XmlNode、SecureXml
 src/test/scala/com/example/webdav/
   ConfigSpec.scala              配置解析与校验
-  StorageSpec.scala             存储层与路径解析
+  XmlSpec.scala                 XML 深度/节点数/DTD 限制
+  PropertyStoreSpec.scala       死属性原子更新与元数据清理
+  StorageSpec.scala             存储层、路径解析与并发写入
   WebDavIntegrationSpec.scala   路由级端到端用例
 ```
 

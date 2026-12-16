@@ -48,7 +48,10 @@ object PropertyHandler extends WebDavMethodHandler:
   private def readPropFindRequest(ctx: WebDavContext): IO[XmlCodec.PropFindRequest] =
     Bodies.collect(ctx.body, ctx.config.storage.maxXmlBytes).flatMap { bytes =>
       if Bodies.isBlank(bytes) then IO.pure(XmlCodec.PropFindRequest.AllProp)
-      else IO.fromEither(XmlCodec.parsePropFind(bytes).left.map(WebDavError.BadRequest(_)))
+      else
+        IO.blocking(XmlCodec.parsePropFind(bytes)).flatMap { parsed =>
+          IO.fromEither(parsed.left.map(WebDavError.BadRequest(_)))
+        }
     }
 
   /** 缺省 Depth 是 infinity（RFC 4918 §9.1）；服务端拒绝时必须带 propfind-finite-depth 条件。 */
@@ -66,7 +69,7 @@ object PropertyHandler extends WebDavMethodHandler:
     if !root.isDirectory || depth == Depth.Zero then IO.pure(List(ctx.storagePath -> root))
     else
       val limit = ctx.config.storage.maxPropfindEntries
-      Ref.of[IO, List[(String, FileResource)]](List(ctx.storagePath -> root)).flatMap { ref =>
+      Ref.of[IO, Vector[(String, FileResource)]](Vector(ctx.storagePath -> root)).flatMap { ref =>
         def walk(storagePath: String, current: Depth): IO[Unit] =
           if current == Depth.Zero then IO.unit
           else
@@ -84,7 +87,7 @@ object PropertyHandler extends WebDavMethodHandler:
               yield ()
             })
 
-        walk(ctx.storagePath, depth) *> ref.get
+        walk(ctx.storagePath, depth) *> ref.get.map(_.toList)
       }
 
   private def buildResponse(
@@ -169,18 +172,19 @@ object PropertyHandler extends WebDavMethodHandler:
       _ <- ctx.checkConditionalWrite(Some(current))
       _ <- ctx.requireLockToken(ctx.path)
       bytes <- Bodies.collect(ctx.body, ctx.config.storage.maxXmlBytes)
-      update <- IO.fromEither(XmlCodec.parsePropertyUpdate(bytes).left.map(WebDavError.BadRequest(_)))
+      update <- IO.blocking(XmlCodec.parsePropertyUpdate(bytes)).flatMap { parsed =>
+        IO.fromEither(parsed.left.map(WebDavError.BadRequest(_)))
+      }
       writableSets = update.sets.filterNot { case (qname, _) => isProtected(qname) }
       writableRemoves = update.removes.filterNot(isProtected)
       denied = update.sets.map(_._1).filter(isProtected) ++ update.removes.filter(isProtected)
-      _ <- if writableSets.isEmpty then IO.unit
+      _ <- if writableSets.isEmpty && writableRemoves.isEmpty then IO.unit
            else
-             ctx.props.set(
+             ctx.props.update(
                ctx.storagePath,
-               writableSets.map { case (qname, node) => DeadProperty(qname.namespace, qname.name, node.toString) }
+               writableSets.map { case (qname, node) => DeadProperty(qname.namespace, qname.name, node.toString) },
+               writableRemoves.map(qname => (qname.namespace, qname.name))
              )
-      _ <- if writableRemoves.isEmpty then IO.unit
-           else ctx.props.remove(ctx.storagePath, writableRemoves.map(qname => (qname.namespace, qname.name)))
     yield
       val applied = (writableSets.map(_._1) ++ writableRemoves).map(qname => propElem(qname, Nil))
       val rejected = denied.map(qname => propElem(qname, Nil))

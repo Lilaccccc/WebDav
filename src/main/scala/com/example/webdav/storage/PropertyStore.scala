@@ -23,6 +23,9 @@ trait PropertyStore:
 
   def remove(path: String, keys: List[(String, String)]): IO[Unit]
 
+  /** 同一次 PROPPATCH 里的 set 与 remove 必须原子生效（RFC 4918 §9.2），不能留下部分更新。 */
+  def update(path: String, sets: List[DeadProperty], removes: List[(String, String)]): IO[Unit]
+
   /** 删除该资源及其整棵子树的死属性。 */
   def delete(path: String): IO[Unit]
 
@@ -45,22 +48,18 @@ final class FilePropertyStore private (root: Path, mutex: Mutex[IO]) extends Pro
   def get(path: String): IO[List[DeadProperty]] =
     readFile(path).map(_.map(_._2).getOrElse(Nil))
 
-  def set(path: String, props: List[DeadProperty]): IO[Unit] =
+  def set(path: String, props: List[DeadProperty]): IO[Unit] = update(path, props, Nil)
+
+  def remove(path: String, keys: List[(String, String)]): IO[Unit] = update(path, Nil, keys)
+
+  def update(path: String, sets: List[DeadProperty], removes: List[(String, String)]): IO[Unit] =
     mutex.lock.surround {
       for
         existing <- readFile(path).map(_.map(_._2).getOrElse(Nil))
-        updated = props.foldLeft(existing) { (acc, prop) =>
+        pruned = existing.filterNot(p => removes.exists(k => k._1 == p.namespace && k._2 == p.name))
+        updated = sets.foldLeft(pruned) { (acc, prop) =>
           acc.filterNot(p => p.namespace == prop.namespace && p.name == prop.name) :+ prop
         }
-        _ <- writeFile(path, updated)
-      yield ()
-    }
-
-  def remove(path: String, keys: List[(String, String)]): IO[Unit] =
-    mutex.lock.surround {
-      for
-        existing <- readFile(path).map(_.map(_._2).getOrElse(Nil))
-        updated = existing.filterNot(p => keys.exists(k => k._1 == p.namespace && k._2 == p.name))
         _ <- if updated.isEmpty then deleteFile(path) else writeFile(path, updated)
       yield ()
     }
@@ -101,12 +100,9 @@ final class FilePropertyStore private (root: Path, mutex: Mutex[IO]) extends Pro
   private def parseFile(file: Path): IO[(String, List[DeadProperty])] =
     for
       bytes <- IO.blocking(Files.readAllBytes(file))
-      parsed <- IO.fromEither(
-        SecureXml
-          .parse(bytes)
-          .left
-          .map(msg => new IllegalStateException(s"死属性文件损坏 $file: $msg"))
-      )
+      parsed <- IO.blocking(SecureXml.parse(bytes)).flatMap { result =>
+        IO.fromEither(result.left.map(msg => new IllegalStateException(s"死属性文件损坏 $file: $msg")))
+      }
     yield decode(parsed)
 
   private def decode(root: Elem): (String, List[DeadProperty]) =
@@ -128,11 +124,16 @@ final class FilePropertyStore private (root: Path, mutex: Mutex[IO]) extends Pro
     for
       _ <- IO.blocking(Files.createDirectories(dir))
       tmp <- IO.blocking(Files.createTempFile(dir, ".props-", ".tmp"))
-      _ <- IO.blocking(Files.write(tmp, render(path, props).getBytes(StandardCharsets.UTF_8)))
-      _ <- IO
-        .blocking(Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING))
+      _ <- (IO.blocking(Files.write(tmp, render(path, props).getBytes(StandardCharsets.UTF_8))) *>
+        IO.blocking(replaceAtomically(tmp, file)))
         .guarantee(IO.blocking(Files.deleteIfExists(tmp)).void.attempt.void)
     yield ()
+
+  private def replaceAtomically(from: Path, to: Path): Unit =
+    try Files.move(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+    catch
+      case _: java.nio.file.AtomicMoveNotSupportedException =>
+        Files.move(from, to, StandardCopyOption.REPLACE_EXISTING)
 
   private def deleteFile(path: String): IO[Unit] =
     IO.blocking(Files.deleteIfExists(fileFor(path))).void
@@ -140,14 +141,19 @@ final class FilePropertyStore private (root: Path, mutex: Mutex[IO]) extends Pro
   private def readAllFiles(): IO[List[(String, List[DeadProperty])]] =
     for
       exists <- IO.blocking(Files.isDirectory(dir))
-      entries <- if !exists then IO.pure(Nil) else IO.blocking {
-        val stream = Files.list(dir)
-        try stream.iterator().asScala.toList
-        finally stream.close()
-      }
-      parsed <- entries
-        .filter(file => Files.isRegularFile(file) && file.getFileName.toString.endsWith(".xml"))
-        .traverse(parseFile)
+      entries <- if !exists then IO.pure(Nil)
+                 else
+                   IO.blocking {
+                     val stream = Files.list(dir)
+                     try
+                       stream
+                         .iterator()
+                         .asScala
+                         .toList
+                         .filter(file => Files.isRegularFile(file) && file.getFileName.toString.endsWith(".xml"))
+                     finally stream.close()
+                   }
+      parsed <- entries.traverse(parseFile)
     yield parsed
 
   private def render(path: String, props: List[DeadProperty]): String =

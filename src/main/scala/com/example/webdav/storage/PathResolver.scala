@@ -4,7 +4,8 @@ import com.example.webdav.config.MountConfig
 import com.example.webdav.error.WebDavError
 
 import java.io.ByteArrayOutputStream
-import java.nio.charset.StandardCharsets
+import java.nio.ByteBuffer
+import java.nio.charset.{CharacterCodingException, CodingErrorAction, StandardCharsets}
 
 final case class ResolvedPath(
     mount: MountConfig,
@@ -66,7 +67,24 @@ final class PathResolver(mounts: List[MountConfig]):
           i += Character.charCount(cp)
       failure match
         case Some(msg) => Left(WebDavError.BadRequest(msg))
-        case None      => Right(new String(out.toByteArray, StandardCharsets.UTF_8))
+        case None =>
+          decodeUtf8(out.toByteArray).flatMap { decoded =>
+            // %2F 解码出的斜杠会把一个路径段变成两层，必须拒绝
+            if decoded.contains('/') then Left(WebDavError.Forbidden(s"路径段不能包含编码的斜杠: $segment"))
+            else Right(decoded)
+          }
+
+  private def decodeUtf8(bytes: Array[Byte]): Either[WebDavError, String] =
+    try
+      Right(
+        StandardCharsets.UTF_8
+          .newDecoder()
+          .onMalformedInput(CodingErrorAction.REPORT)
+          .onUnmappableCharacter(CodingErrorAction.REPORT)
+          .decode(ByteBuffer.wrap(bytes))
+          .toString
+      )
+    catch case _: CharacterCodingException => Left(WebDavError.BadRequest("路径包含非法的 UTF-8 编码"))
 
   private def isHex(c: Char): Boolean =
     (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')

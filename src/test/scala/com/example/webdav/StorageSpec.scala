@@ -12,6 +12,7 @@ import org.typelevel.log4cats.slf4j.Slf4jLogger
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
+import scala.jdk.CollectionConverters.*
 
 class StorageSpec extends CatsEffectSuite:
 
@@ -142,4 +143,60 @@ class StorageSpec extends CatsEffectSuite:
   test("保留目录名不会被当成普通资源访问") {
     val resolver = new PathResolver(List(MountConfig("/dav", Path.of("."), readOnly = false, maxFileSize = None)))
     assert(resolver.resolve("/dav/.webdav-props/x").isLeft)
+  }
+
+  private def leftoverNames(root: Path): List[String] =
+    val stream = Files.list(root)
+    try stream.iterator().asScala.map(_.getFileName.toString).filter(_.startsWith(".webdav-")).toList
+    finally stream.close()
+
+  test("路径段里的编码斜杠与非法 UTF-8 被拒绝") {
+    val resolver = new PathResolver(List(MountConfig("/dav", Path.of("."), readOnly = false, maxFileSize = None)))
+    assert(resolver.resolve("/dav/a%2Fb").isLeft)
+    assert(resolver.resolve("/dav/%FF%FE").isLeft)
+  }
+
+  test("并发写入同一路径只会留下某一次完整内容，且不留临时文件") {
+    withStorage { (storage, root) =>
+      val bodies = (1 to 8).map(index => "x" * 2000 + index).toList
+      for
+        _ <- bodies.map(body => storage.write("a.txt", bytes(body), 1024 * 1024)).parSequence
+        content <- readAll(storage.read("a.txt"))
+        leftovers <- IO.blocking(leftoverNames(root))
+      yield
+        assert(bodies.contains(content))
+        assertEquals(leftovers, Nil)
+    }
+  }
+
+  test("COPY 覆盖目录时旧目标里的多余文件不会残留") {
+    withStorage { (storage, root) =>
+      for
+        _ <- storage.createDirectory("src")
+        _ <- storage.write("src/a.txt", bytes("a"), 1024)
+        _ <- storage.createDirectory("dst")
+        _ <- storage.write("dst/stale.txt", bytes("stale"), 1024)
+        _ <- storage.copy("src", "dst", overwrite = true)
+        children <- storage.list("dst")
+        leftovers <- IO.blocking(leftoverNames(root))
+      yield
+        assertEquals(children.map(_.name), List("a.txt"))
+        assertEquals(leftovers, Nil)
+    }
+  }
+
+  test("MOVE 覆盖目录后目标只剩源内容，且不留备份文件") {
+    withStorage { (storage, root) =>
+      for
+        _ <- storage.createDirectory("src")
+        _ <- storage.write("src/a.txt", bytes("a"), 1024)
+        _ <- storage.createDirectory("dst")
+        _ <- storage.write("dst/stale.txt", bytes("stale"), 1024)
+        _ <- storage.move("src", "dst", overwrite = true)
+        children <- storage.list("dst")
+        leftovers <- IO.blocking(leftoverNames(root))
+      yield
+        assertEquals(children.map(_.name), List("a.txt"))
+        assertEquals(leftovers, Nil)
+    }
   }

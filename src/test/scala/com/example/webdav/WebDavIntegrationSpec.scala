@@ -23,7 +23,7 @@ class WebDavIntegrationSpec extends CatsEffectSuite:
 
   private def baseConfig(root: Path): AppConfig =
     AppConfig(
-      server = ServerConfig("127.0.0.1", 0, gracefulShutdown = true, 10.seconds, 64),
+      server = ServerConfig("127.0.0.1", 0, 10.seconds, 64),
       storage = StorageConfig(
         maxFileSize = 1024 * 1024,
         allowCreate = true,
@@ -339,5 +339,64 @@ class WebDavIntegrationSpec extends CatsEffectSuite:
       app.run(request(Method.PROPFIND, "/dav/.webdav-props/x")).map { response =>
         assertEquals(response.status, Status.NotFound)
       }
+    }
+  }
+
+  test("只有读写权限的用户 MOVE 返回 403，COPY 仍然成功") {
+    val withLimitedUser = (config: AppConfig) =>
+      config.copy(auth =
+        AuthConfig(
+          enabled = true,
+          realm = "test",
+          users = List(
+            UserConfig("u", Some("p"), None, None, Set(Permission.Read, Permission.Write), None)
+          )
+        )
+      )
+
+    withApp(withLimitedUser) { app =>
+      val credentials = Base64.getEncoder.encodeToString("u:p".getBytes(StandardCharsets.UTF_8))
+      val auth = raw("Authorization", s"Basic $credentials")
+      for
+        _ <- app.run(withBody(request(Method.PUT, "/dav/a.txt", auth), "a"))
+        copied <- app.run(request(Method.COPY, "/dav/a.txt", raw("Destination", "/dav/b.txt"), auth))
+        moved <- app.run(request(Method.MOVE, "/dav/a.txt", raw("Destination", "/dav/c.txt"), auth))
+        source <- app.run(request(Method.GET, "/dav/a.txt", auth))
+      yield
+        assertEquals(copied.status, Status.Created)
+        assertEquals(moved.status, Status.Forbidden)
+        assertEquals(source.status, Status.Ok)
+    }
+  }
+
+  test("PROPPATCH 同一请求里的 remove 与 set 一起生效") {
+    val initial =
+      """<?xml version="1.0" encoding="utf-8"?>
+        |<D:propertyupdate xmlns:D="DAV:" xmlns:Z="http://ns.example.com/">
+        |  <D:set><D:prop><Z:a>1</Z:a><Z:b>2</Z:b></D:prop></D:set>
+        |</D:propertyupdate>""".stripMargin
+    val patch =
+      """<?xml version="1.0" encoding="utf-8"?>
+        |<D:propertyupdate xmlns:D="DAV:" xmlns:Z="http://ns.example.com/">
+        |  <D:remove><D:prop><Z:a/></D:prop></D:remove>
+        |  <D:set><D:prop><Z:b>3</Z:b></D:prop></D:set>
+        |</D:propertyupdate>""".stripMargin
+    val find =
+      """<?xml version="1.0" encoding="utf-8"?>
+        |<D:propfind xmlns:D="DAV:" xmlns:Z="http://ns.example.com/">
+        |  <D:prop><Z:a/><Z:b/></D:prop>
+        |</D:propfind>""".stripMargin
+
+    withApp() { app =>
+      for
+        _ <- app.run(withBody(request(Method.PUT, "/dav/a.txt"), "hello"))
+        _ <- app.run(withBody(request(Method.PROPPATCH, "/dav/a.txt"), initial))
+        _ <- app.run(withBody(request(Method.PROPPATCH, "/dav/a.txt"), patch))
+        response <- app.run(withBody(request(Method.PROPFIND, "/dav/a.txt", raw("Depth", "0")), find))
+        body <- bodyText(response)
+      yield
+        assertEquals(response.status, Status.MultiStatus)
+        assert(body.contains(">3<"))
+        assert(body.contains("404"))
     }
   }

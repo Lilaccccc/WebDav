@@ -46,7 +46,9 @@ object LockHandler extends WebDavMethodHandler:
       timeout: Option[FiniteDuration]
   ): IO[Response[IO]] =
     for
-      request <- IO.fromEither(XmlCodec.parseLockInfo(body).left.map(WebDavError.BadRequest(_)))
+      request <- IO.blocking(XmlCodec.parseLockInfo(body)).flatMap { parsed =>
+        IO.fromEither(parsed.left.map(WebDavError.BadRequest(_)))
+      }
       _ <- validate(request)
       depth = ctx.headers.depth.getOrElse(Depth.Infinity)
       created <- if current.isEmpty then createLockNull(ctx) else IO.pure(false)

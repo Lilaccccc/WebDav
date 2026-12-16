@@ -11,7 +11,7 @@ class ConfigSpec extends CatsEffectSuite:
 
   private def baseConfig: AppConfig =
     AppConfig(
-      server = ServerConfig("127.0.0.1", 8080, gracefulShutdown = true, 10.seconds, 128),
+      server = ServerConfig("127.0.0.1", 8080, 10.seconds, 128),
       storage = StorageConfig(1024, true, true, true, false, 100, 4096),
       auth = AuthConfig(enabled = false, realm = "test", users = Nil),
       mounts = List(MountConfig("/dav", Paths.get("."), readOnly = false, maxFileSize = None)),

@@ -1,8 +1,9 @@
 package com.example.webdav.xml
 
-import org.xml.sax.InputSource
-import scala.xml.{Elem, Node}
+import org.xml.sax.{Attributes, InputSource, SAXException}
+import scala.xml.Elem
 import scala.xml.factory.XMLLoader
+import scala.xml.parsing.NoBindingFactoryAdapter
 
 import java.io.ByteArrayInputStream
 import javax.xml.parsers.{SAXParser, SAXParserFactory}
@@ -14,6 +15,22 @@ object SecureXml:
 
   private val Loader = new XMLLoader[Elem]:
     override def parser: SAXParser = newParser()
+
+    /** 限制前移到解析阶段：超限立刻中断，避免先把整棵树建出来再递归检查（递归会爆栈）。 */
+    override def adapter: NoBindingFactoryAdapter = new NoBindingFactoryAdapter:
+      private var depth = 0
+      private var nodes = 0
+
+      override def startElement(uri: String, localName: String, qName: String, atts: Attributes): Unit =
+        depth += 1
+        nodes += 1
+        if depth > MaxDepth then throw new SAXException(s"XML 嵌套深度超过 $MaxDepth")
+        if nodes > MaxNodes then throw new SAXException(s"XML 节点数超过 $MaxNodes")
+        super.startElement(uri, localName, qName, atts)
+
+      override def endElement(uri: String, localName: String, qName: String): Unit =
+        depth -= 1
+        super.endElement(uri, localName, qName)
 
   private def newParser(): SAXParser =
     val factory = SAXParserFactory.newInstance()
@@ -27,24 +44,8 @@ object SecureXml:
     factory.newSAXParser()
 
   def parse(bytes: Array[Byte]): Either[String, Elem] =
-    try
-      val elem = Loader.loadXML(new InputSource(new ByteArrayInputStream(bytes)), newParser())
-      checkLimits(elem)
+    try Right(Loader.loadXML(new InputSource(new ByteArrayInputStream(bytes)), newParser()))
     catch case e: Exception => Left(s"XML 解析失败: ${e.getMessage}")
-
-  private def checkLimits(root: Elem): Either[String, Elem] =
-    var nodes = 0
-    var depthExceeded = false
-
-    def walk(node: Node, depth: Int): Unit =
-      nodes += 1
-      if depth > MaxDepth then depthExceeded = true
-      node.child.foreach(child => walk(child, depth + 1))
-
-    walk(root, 1)
-    if depthExceeded then Left(s"XML 嵌套深度超过 $MaxDepth")
-    else if nodes > MaxNodes then Left(s"XML 节点数超过 $MaxNodes")
-    else Right(root)
 
   /** 取元素的命名空间 URI；无前缀且无默认命名空间时返回空串。 */
   def namespaceOf(elem: Elem): String =

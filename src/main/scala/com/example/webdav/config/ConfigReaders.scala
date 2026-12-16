@@ -43,10 +43,9 @@ object ConfigReaders:
     for
       host <- atOr[String](cur, "host", "0.0.0.0")
       port <- atOr[Int](cur, "port", 8080)
-      graceful <- atOr[Boolean](cur, "graceful-shutdown", true)
       shutdownTimeout <- durationAt(cur, "shutdown-timeout", 10.seconds)
       maxConnections <- atOr[Int](cur, "max-connections", 256)
-    yield ServerConfig(host, port, graceful, shutdownTimeout, maxConnections)
+    yield ServerConfig(host, port, shutdownTimeout, maxConnections)
   }
 
   given ConfigReader[StorageConfig] = ConfigReader.fromCursor { cur =>
